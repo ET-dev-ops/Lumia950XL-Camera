@@ -1,0 +1,51 @@
+; Independent Lumia 950 XL camera driver - Stage 1 development foundation.
+; This root-enumerated ID is ONLY for controlled driver-load testing.
+; It does not bind to or initialise the physical camera and exposes no capture filter.
+; A physical-camera package must use a verified ACPI hardware ID instead.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Camera
+ClassGuid   = {ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
+Provider    = %ProviderName%
+DriverVer   = 11/28/2026,0.1.0.0
+CatalogFile.NTARM64 = Lumia950XLCamera.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+DriverCopyFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+Lumia950XLCamera.sys = 1
+
+[Manufacturer]
+%ProviderName% = Models,NTARM64
+
+[Models.NTARM64]
+%DeviceDescription% = Install, Root\Lumia950XLCamera
+
+[Install.NTARM64]
+CopyFiles = DriverCopyFiles
+
+[Install.NTARM64.Services]
+AddService = Lumia950XLCamera,0x00000002,ServiceInstall
+
+[ServiceInstall]
+DisplayName    = %ServiceDescription%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %12%\Lumia950XLCamera.sys
+
+[DriverCopyFiles]
+Lumia950XLCamera.sys
+
+[Strings]
+ProviderName       = "Independent Lumia 950 XL Driver Project"
+DeviceDescription  = "Lumia 950 XL Camera Foundation (Stage 1, no capture)"
+ServiceDescription = "Lumia 950 XL Camera AVStream Foundation"
+DiskName           = "Lumia 950 XL Camera Development Media"

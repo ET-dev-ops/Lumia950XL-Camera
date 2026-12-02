@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" ToolsVersion="12.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|ARM64">
+      <Configuration>Debug</Configuration>
+      <Platform>ARM64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|ARM64">
+      <Configuration>Release</Configuration>
+      <Platform>ARM64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{B48D0F6C-950A-4B11-A000-000000000001}</ProjectGuid>
+    <RootNamespace>Lumia950XLCamera</RootNamespace>
+    <Configuration Condition="'$(Configuration)' == ''">Debug</Configuration>
+    <Platform Condition="'$(Platform)' == ''">ARM64</Platform>
+    <TargetVersion>Windows10</TargetVersion>
+    <DriverTargetPlatform>Windows Driver</DriverTargetPlatform>
+    <DriverType>WDM</DriverType>
+    <!-- Use the installed v143 compiler with explicit WDK props/targets. This
+         avoids depending on the optional Visual Studio WDK IDE integration. -->
+    <PlatformToolset>v143</PlatformToolset>
+    <ConfigurationType>Driver</ConfigurationType>
+    <WDKContentRoot>C:\Program Files (x86)\Windows Kits\10\</WDKContentRoot>
+    <WDKBuildFolder>10.0.26100.0</WDKBuildFolder>
+    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+    <DDK_INC_PATH>$(WDKContentRoot)Include\$(WindowsTargetPlatformVersion)\km\</DDK_INC_PATH>
+    <KIT_SHARED_IncludePath>$(WDKContentRoot)Include\$(WindowsTargetPlatformVersion)\shared\</KIT_SHARED_IncludePath>
+    <DDK_LIB_PATH>$(WDKContentRoot)Lib\$(WindowsTargetPlatformVersion)\km\arm64\</DDK_LIB_PATH>
+    <SignMode>Off</SignMode>
+    <!-- Explicit ARM64 API-validation inputs are needed because the optional
+         Visual Studio WDK toolset integration is not installed. -->
+    <ApiValidator_Enable>true</ApiValidator_Enable>
+    <ApiValidator_SupportedApisFile>$(WDKContentRoot)build\$(WDKBuildFolder)\universalDDIs\arm64\UniversalDDIs.xml</ApiValidator_SupportedApisFile>
+    <ApiValidator_ModuleWhiteListFile>$(WDKContentRoot)build\$(WDKBuildFolder)\universalDDIs\arm64\ModuleWhitelist.xml</ApiValidator_ModuleWhiteListFile>
+  </PropertyGroup>
+  <Import Project="$(WDKContentRoot)build\$(WDKBuildFolder)\WindowsDriver.Default.props" />
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration" Condition="'$(Configuration)|$(Platform)'=='Debug|ARM64'">
+    <UseDebugLibraries>true</UseDebugLibraries>
+  </PropertyGroup>
+  <PropertyGroup Label="Configuration" Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">
+    <UseDebugLibraries>false</UseDebugLibraries>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <Import Project="$(WDKContentRoot)build\$(WDKBuildFolder)\WindowsDriver.Common.props" />
+  <Import Project="$(WDKContentRoot)build\$(WDKBuildFolder)\WindowsDriver.KernelMode.props" />
+  <PropertyGroup>
+    <OutDir>$(MSBuildProjectDirectory)\build\$(Configuration)\</OutDir>
+    <IntDir>$(MSBuildProjectDirectory)\build\obj\$(Configuration)\</IntDir>
+    <TargetName>Lumia950XLCamera</TargetName>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\include;$(DDK_INC_PATH);$(DDK_INC_PATH)crt;$(KIT_SHARED_IncludePath);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <PreprocessorDefinitions>UNICODE;_UNICODE;_NO_SYS_GUID_OPERATOR_EQ_;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <ExceptionHandling>false</ExceptionHandling>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>$(DDK_LIB_PATH)\ks.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+    <ResourceCompile>
+      <AdditionalIncludeDirectories>$(DDK_INC_PATH);$(KIT_SHARED_IncludePath);$(WDKContentRoot)Include\$(WindowsTargetPlatformVersion)\um;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>UNICODE;_UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ResourceCompile>
+    <DriverSign>
+      <FileDigestAlgorithm>sha256</FileDigestAlgorithm>
+      <SignMode>Off</SignMode>
+    </DriverSign>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="source\driver.c" />
+    <ClCompile Include="source\device.c" />
+    <ClInclude Include="include\lumia_camera.h" />
+    <ResourceCompile Include="source\Lumia950XLCamera.rc" />
+    <Inf Include="inf\Lumia950XLCamera.inf">
+      <!-- INF validation and packaging are performed by build-driver.ps1. -->
+      <ExcludedFromBuild>true</ExcludedFromBuild>
+    </Inf>
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Import Project="$(WDKContentRoot)build\$(WDKBuildFolder)\WindowsDriver.Common.targets" />
+  <PropertyGroup>
+    <ApiValidator_SupportedApisFile>$(WDKContentRoot)build\$(WDKBuildFolder)\universalDDIs\arm64\UniversalDDIs.xml</ApiValidator_SupportedApisFile>
+    <ApiValidator_ModuleWhiteListFile>$(WDKContentRoot)build\$(WDKBuildFolder)\universalDDIs\arm64\ModuleWhitelist.xml</ApiValidator_ModuleWhiteListFile>
+  </PropertyGroup>
+</Project>

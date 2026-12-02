@@ -1,0 +1,624 @@
+# Lumia 950 XL Independent Driver Development Tracker
+
+Target: Microsoft Lumia 950 XL (RM-1116), Windows 11 ARM64. Compilation is not evidence of hardware compatibility. `FUNCTIONAL` is reserved for functionality verified on the physical device.
+
+**Consolidated status & roadmap: [CAMERA_ROADMAP.md](CAMERA_ROADMAP.md)** — where we are: **Phase A (first real sensor read) DONE on hardware 2026-11-30.** The rear sensor's SMIA identity reads back on CCI master 1 / 0x20 (module 0xEACA, sensor model 0x0230). Remaining phases: Phase B, raw capture (sensor register writes + CSIPHY/CSID/VFE pipeline; register data must come from the original driver, not be invented); Phase C, 3A, which is proprietary.
+
+| Hardware component | Original firmware driver | WOA equivalent | Reverse-engineering status | Architecture status | Implementation status | Build status | Testing status | Known issues | Next steps |
+|---|---|---|---|---|---|---|---|---|---|
+| Camera / imaging | Full ARM32 qccamavs/core/ISP/platform/sensor/flash/JPEG stack identified | Real ARM64 AVS/ISP/platform; ARM64 core and 3 sensors are identical LumiaNull placeholders | REVERSE ENGINEERING — 28 camera binaries analyzed in independent Ghidra; AVS/core/sensor entry and dispatch paths, exact private IOCTL anchors, and DSDT/SSDT resources documented; complete private ABI remains | ARCHITECTURE DEFINED — compatibility-first WDM AVStream front end with independent KMDF core/sensor layers; fully independent fallback | DEVELOPMENT IN PROGRESS — independent Stage 1 lifecycle and read-only resource discovery; no capture filter | BUILD SUCCESSFUL — Debug and Release ARM64, API validation and Inf2Cat passed; test-signed SYS/CAT packages produced | DEVICE TESTED — Stage 2 sensor v0.2.6.0 loads and runs on all 3 sensor nodes (rear/front/tertiary); real `qcCameraPlatform`+`qci2c` up; but platform-channel open fails `STATUS_OBJECT_PATH_NOT_FOUND` at PlatformStage 3, 0 CCI attempts, ModelId 0 (testing/results/STAGE2_RESULTS.md). v0.2.7.0 (GUID fix) VALIDATED on device 2026-11-29 after devcon force-rebind: platform channel now OPENS (PlatformStage 7, PlatformStatus 0, QueryFlags 0) and the first CCI read is issued (CciAttempts 1). ModelId still 0 (LastCciStatus 0x1, unconfirmed; probe is unpowered and ignores request Result) — likely false positive. Physical camera still BLOCKED (no real sensor read yet) | ROOT CAUSE RECOVERED from qccamplatform8994.arm64.sys: platform channel GUID `Data4` was byte-transposed (`…40BB30E1D859` vs real `…40BBE130D859` at .rdata 0x14001b708); IOCTL `0x002326A7` confirmed correct. Source fix applied in driver.c/platform.c (NOT yet built/tested). Real ARM64 core/sensors absent; function-table layouts, GPIO/power roles, DCC/NVM/OIS, live API compat still unresolved | Rebuild Release ARM64, bump DriverVer so pnputil re-binds, re-stage + re-run Install-Stage2-Sensor.cmd; success = PlatformStage 7, CciAttempts>0, ModelId≠0. Watch for 8-byte vs 56-byte GET_PRIVATE_INTERFACE output mismatch. See testing/results/STAGE2_RESULTS.md |
+| Display / graphics | INVESTIGATING | INVESTIGATING | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | Support status must be evidenced | Inventory and correlation only; do not delay camera |
+| Touchscreen | INVESTIGATING | INVESTIGATING | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | Support status must be evidenced | Inventory and correlation only |
+| Audio | INVESTIGATING | INVESTIGATING | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | Support status must be evidenced | Inventory and correlation only |
+| Cellular modem / radio | INVESTIGATING | INVESTIGATING | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | Support status must be evidenced | Inventory and correlation only |
+| Wi-Fi | INVESTIGATING | INVESTIGATING | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | Support status must be evidenced | Inventory and correlation only |
+| Bluetooth | INVESTIGATING | INVESTIGATING | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | Support status must be evidenced | Inventory and correlation only |
+| USB | INVESTIGATING | INVESTIGATING | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | Support status must be evidenced | Inventory and correlation only |
+| Sensors | INVESTIGATING | INVESTIGATING | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | Support status must be evidenced | Inventory and correlation only |
+| GPS / location | INVESTIGATING | INVESTIGATING | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | Support status must be evidenced | Inventory and correlation only |
+| Power management | INVESTIGATING | INVESTIGATING | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | Camera power sequencing may depend on this | Inventory and correlation; identify camera dependencies |
+| Battery / charging | INVESTIGATING | INVESTIGATING | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | Support status must be evidenced | Inventory and correlation only |
+| Storage | INVESTIGATING | INVESTIGATING | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | Support status must be evidenced | Inventory and correlation only |
+| Secure hardware / crypto | INVESTIGATING | INVESTIGATING | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | Camera firmware authentication may depend on this | Inventory and correlation; identify camera dependencies |
+| Buttons / input | INVESTIGATING | INVESTIGATING | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | Camera button may be separate | Inventory and correlation only |
+| Other platform hardware | INVESTIGATING | INVESTIGATING | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED | Support status must be evidenced | Inventory and correlation only |
+
+## Camera milestones
+
+- [x] Independent workspace and directory structure created.
+- [x] Existing build and reverse-engineering tools located and verified.
+- [x] WDM AVStream Stage 1 source implemented.
+- [x] ARM64 Debug and Release SYS/PDB built with compiler/linker warnings treated as errors.
+- [x] ARM64 universal-driver API validation passed.
+- [x] INF signability validation and ARM64 CAT generation passed with no Inf2Cat errors or warnings.
+- [x] Workspace-local test certificate created; SYS and CAT test-signed without changing host certificate stores.
+- [x] Original and WOA camera stacks correlated; null ARM64 core/sensor placeholders identified.
+- [x] Independent Ghidra project and REA evidence created for the camera stack; key entry/AddDevice/dispatch paths and exact observed IOCTL values documented.
+- [x] UEFI DSDT/SSDT camera resources and dependency relationships decoded and correlated with INFs and PrepareHardware routines.
+- [ ] Physical camera PnP resources, complete core/sensor interfaces, power sequence, and firmware provenance verified on the device (INF hardware IDs and downloaded firmware resources are known).
+- [ ] Physical-camera INF created (the current root-enumerated INF is only a load-test foundation).
+- [ ] Capture filter and real frame pipeline implemented.
+- [x] Stage 1 physical-device load test approved and performed: `ROOT\CAMERA\0000` and the ARM64 service are running.
+- [x] Stage 2 sensor v0.2.6.0 deployed and run on device: binds all 3 ACPI sensor nodes; emits detection telemetry.
+- [x] Open the Qualcomm camera platform channel from the sensor driver — VERIFIED on device 2026-11-29 (v0.2.7.0, forced rebind): PlatformStage 7, PlatformStatus 0x0, PlatformQueryFlags 0x0, GET_PRIVATE_INTERFACE callback acquired. The transposed-GUID fix is confirmed working on hardware.
+- [~] First read-only CCI/I²C transaction: CciAttempts>0 reached. RE confirmed the Invoke return is a CCI status (0=OK, 1=GENERAL ERROR), so LastCciStatus 0x1 = the cold read FAILED (false positive). Success check fixed in source (require CCI_Status_OK; record raw status + Result). A real ModelId needs sensor power = command 0x232027. Power path RE'd across platform + original ARM32 sensor: command namespace 0x2320xx is shared ARM32/ARM64; 0x23201B=DeviceActivate (PoFx platform wake), 0x232027=per-component rail enable, 0x232003=CCI init; model-ID = SMIA reg 0x0000 (known IDs 0x5E80/0x3BB/0x7A3/0x0298). Full power-up is multi-command. v0.2.8.0 on-device power probe (2026-11-29): platform wake (0x23201B) OK, but enabling each rail component 0-3 (0x232027) + 30ms still gave CCI GENERAL ERROR on all (PoweredComponent 0xFFFFFFFF) — rails alone don't wake the sensor. Reset RE'd (2026-11-29): 0x232027 only writes rail/clock enable bits (FUN_140009000, no GPIO); sensor reset/XSHUTDOWN is a GPIO driven by WritetoGpio via commands 0x232017/0x232053 (0x23206F/73 are gyro). So full power-up = rails (0x232027) -> deassert reset GPIO -> settle -> read. v0.2.9.0 on device: sensors declare NO Connection resources (ConnectionCount=0) — reset is NOT sensor-owned. Per CAMERA_ACPI_RESOURCE_MAP.md the platform CAMP/QCOM245E owns the camera GPIOs (SoC 0x5C,0x5B,0x66,0x6A,0x68,0x69,0x0C,0x08,0x15 + PMIC 0x508) incl. the sensor resets/MCLK; so reset goes via platform cmd 0x232053. BLOCKER: which GPIO is the rear reset (+polarity) is unlabeled in firmware — must be RE'd from platform PrepareHardware 0x14003B374 + core index selection (ARM64 core is stubbed). See testing/results/STAGE2_RESULTS.md.
+- [x] **First real read-only sensor read: VERIFIED on device 2026-11-30 (v0.2.22–v0.2.24).** Root cause of all earlier failures: the CCI was never opened (platform command 0x232003, which the stub core never sends). After opening it, the rear node reads an SMIA-compliant device on **CCI master 1, slave 0x20 (7-bit 0x10)**. Identity is stable across runs:
+  - Module: model 0x0000 = 0xEACA, revision 0x05, manufacturer 0x0A, smia_version 0x0A.
+  - Sensor silicon: model 0x0016 = **0x0230**, revision 0x10, manufacturer 0x0B, firmware 0x01, serial 0.
+  - `[H]` The sensor is most likely a Sony IMX230, based on Sony's convention of putting the part number in 0x0016. Not confirmed from a primary source.
+  - Read-only bus survey (8-bit pointer, 1-byte reads; 3 ACKs):
+    - master 0 / 0x60 (byte 0x16)
+    - master 1 / 0x20 (the sensor)
+    - master 1 / 0x7C (byte 0x65)
+  - The 0x60 and 0x7C devices are not yet identified; `[H]` they are likely the actuator, EEPROM or flash.
+  - All reads only; no sensor register writes. See CAMERA_ROADMAP.md.
+- [x] **Rear sensor streaming: VERIFIED on device 2026-11-30 (v0.3.0.0, log 20).**
+  - First sensor register writes: 240 bursts, all ACKed. Sources: init + mode 4 (2672×1504 RAW10) generated from the original `0AEACA05.dcc`; stream-on/off sequence from the original rear library; CCI write cmd 0x23200F.
+  - Frame counter 0x0005: 0xFF → 1..0x0B while streaming → 0xFF after stop (≈18–20 fps).
+  - mode_select reads 1 while streaming and 0 after stop.
+  - No frame captured yet: the CSI receive path is not configured.
+- [~] **AVStream drop-in contract (v0.4.1 probe): AVS accepts detection, format chain and mode lists; VFE init then fails at the ISP step.**
+  - 2026-11-30, phone: both ISP interfaces (`{3E9C0FDB…}\Exclusive`, `{10421065…}\NonExclusive`) are `Enabled`, and `qccamisp8994.sys` is running. "Interface missing" is ruled out.
+  - The cause is now an ISP open/session-create failure. Static RE narrowed it to ISP FileCreate/session-manager open, GETFNTABLE, or cmd 1000 S1–S8.
+  - ETW capture works (registry switches plus logman; `drivers/camera/tools/decode_camtrace.py`). At boot AVS registers our probe as the back camera and publishes the camera device.
+  - **Exact failure (Camera app, 2026-11-30):** ISP `ISPIF_CMD_ID_RESET` times out (`DAL_ispif_reset CameraWaitOnSignal result 0xC`), giving `OnInitialize` 0xE801000C. Retries fail with 0x2F from leaked ISP state.
+  - Static RE: the ISP powers nothing for the ISPIF itself. `[H]` The reset needs the camera-platform power/clock state that the original sensor driver holds while open; ours drops it after the boot probe.
+  - **v0.4.2 BUILT 2026-11-30.** Release ARM64, test-signed; import allowlist, Inf2Cat and package verifier PASS. **Not yet run on the device.**
+    - When the one-shot arm is consumed, which now happens before the boot power-up, the verified power state is held: PS0, DeviceActivate, POWER_ENABLE 0–3, CCI open and GPIOs.
+    - D0Exit releases it.
+    - The probe log is now a ring with per-call `TimeMs`, plus `AvsFlushCount`, `AvsLastCallMs`, `PowerHeld` and `AvsHoldPower`.
+    - Success criterion: the ISPIF reset completes and AVS issues sensor cmd 0x21.
+    - **v0.4.3 BUILT 2026-11-30** (Release ARM64, test-signed, verifier PASS; **not yet run on device**):
+      - The power hold is removed (flash fix).
+      - New `ispclock.c`: at the first AVS GETFNTABLE, or else the first sensor open, it opens the ISP's NonExclusive interface and sends `IOCTL_KMD_ISP_ACTIVATE_CLOCKS` (0x232007). That is the same request AVS sends only after a successful init. `IOCTL_KMD_ISP_DEACTIVATE_CLOCKS` (0x23200B) is sent in D0Exit.
+      - Telemetry: `IspClockStage`, `IspClockStatus`, `IspClockActive`, `IspClockTrigger`, `IspClockMs`.
+      - **Device result:** the clocks were activated (stage 5, at 6.8 s), but the ISPIF reset still timed out, so the hypothesis is refuted. No ISPIF interrupt-thread message appears in any trace. Next proposal: a read-only v0.4.4 that reads the ISPIF IRQ status during the reset wait.
+    - **v0.4.4 BUILT 2026-11-30** (Release ARM64, test-signed, DriverVer 0.4.4.0, import allowlist + Inf2Cat + verifier PASS; **not yet run on device**):
+      - New `ispifprobe.c`, READ-ONLY. It maps the ISPIF page (0xFDA0A000/0xC00, the first QCOM2432 memory resource) at the first AVS GETFNTABLE; mapping reads nothing.
+      - On each AVS sensor close (cmd 0x01), which comes about 14 ms before `ISPIF_CMD_ID_RESET`, a timer reads ISPIF status0/1/2 (+0x21C/+0x220/+0x224) and the IRQ mask (+0x208): first read at +300 ms, then every 250 ms, 12 samples (up to 4 windows). No register write exists anywhere; the verifier enforces this.
+      - D0Exit stops the timer and unmaps before releasing the ISP clocks.
+      - Telemetry: `IspifMapped`, `IspifMapStatus`, `IspifWindows`, `IspifSampleCount`, `IspifLastCloseMs`, `IspifStatus0Or`, `IspifResetDoneSeen`, `IspifSamples` (28-byte records: Window, Index, TimeMs, Status0, Status1, Status2, IrqMask0).
+      - Reading: `IspifResetDoneSeen` = 1 (status0 bit 27) means the reset completed but the interrupt (GSIV 0x57) was not delivered. 0 means the reset never completes (missing power/clock). A hang means the block was unclocked.
+      - Also fixed a latent v0.4.3 bug: `LumiaIspClockRelease` took `AvsLock` in D0Exit on all three nodes, but the lock exists only on the rear node (NULL on front/tertiary). It is now guarded.
+      - **Install attempt 2026-11-30: phone bugchecked** `[HW]` (`testing/logs/crash-2026-11-30-v044-install/analyze.txt`). Bugcheck 0x10D/5 (WDF handle of the wrong type, handle = NULL) in `WdfSpinLockAcquire`, called from `Lumia950XLSensor+0x42bc` in `EvtDeviceD0Exit` during device removal. The loaded image timestamp (2026-11-30 14:13:17) is **v0.4.3**, so this is exactly the NULL-`AvsLock` bug, hit when `devcon updateni` unloaded v0.4.3 from a front/tertiary node. It is not caused by v0.4.4 code. The install log was lost (0 bytes). v0.4.4 is now in the driver store and in `System32\drivers`, so every node loads the fixed code on the next boot. The probe was not armed: the crash came before that step.
+      - **v0.4.4 device result 2026-11-30** `[HW]` (`testing/logs/camtrace-2026-11-30/avs-probe-dump (7).log`, `decoded-live4.txt`). Re-install was clean, no freeze.
+        - All 24 reads were live (IRQ mask = 0x08000000, the reset-done bit the ISP programs). Status0/1/2 = 0 every time; bit 27 was never seen.
+        - Timing correction: AVS's sensor close comes in the failure cleanup, AFTER the reset times out, not before it. So both windows sampled after the reset had failed (window 1 started 0.31 s after the timeout).
+        - `[V qccamisp8994 FUN_14001ee40]` The reset wait is a hard-coded 2000 ms. The timeout path does not clear ISPIF status (it only logs and rewrites mask +0x208), and the IST never ran. A completed reset would have left bit 27 latched. **Conclusion: the ISPIF reset never completes in hardware.** Interrupt delivery (candidate 2) is effectively refuted.
+        - **Tool bug fixed:** `decode_camtrace.py` treated ETW timestamps as 100 ns units, but these traces use QPC at 19.2 MHz (ClockType 1). Every interval decoded before today is 1.92× too long. Fixed: the clock is now read from the ETL header (validated against tracerpt: 10.06 s span). The real reset wait is 2.006 s, matching the 2000 ms constant. Earlier "3.85 s" figures in these docs are uncorrected values.
+    - **v0.4.5 BUILT 2026-11-30** (Release ARM64, test-signed, DriverVer 0.4.5.0, import allowlist + Inf2Cat + verifier PASS; **not yet run on device**). Read-only clock + ISPIF probe; see `reverse-engineering/reports/ISPIF_CLOCK_REQUIREMENTS.md`.
+      - Window trigger moved to AVS sensor **open** (cmd 0x00): +50 ms, then every 100 ms, 20 samples, up to 3 windows. That covers the 2.0 s reset wait. Plus one boot baseline (window 0) at the first GETFNTABLE.
+      - Each sample: 15 camera CBCRs + `camss_top_gdsc` and `vfe_gdsc` (MMCC page 0xFD8C3000, offsets sourced from Linux mmcc-msm8994.c and cross-checked), plus ISPIF status0/1/2 and mask.
+      - **Safety gate:** the ISPIF is read only when `camss_ispif_ahb_clk`, `camss_top_ahb_clk` and `camss_ahb_clk` all show CLK_OFF clear. Otherwise it records 0xDEADC10C. This avoids an unclocked AHB access at boot.
+      - Telemetry: `IspifSamples` (96-byte records), `IspifMapped` (bit0 ISPIF, bit1 MMCC), `IspifLastOpenMs`, `IspifResetDoneSeen`. Decode on the PC with `drivers/camera/tools/decode_probe_dump.py`.
+      - Reading: clocks owned by the sensor's D0 (ispif_ahb, csi_vfe0, csi0*) OFF during the wait means the PEP isn't applying `\_SB.CAMS` DSTATE 0. All ON with no reset latch means clocks are ruled out; next is the ARM32 core's CSID/CSIPHY setup.
+      - **Device result 2026-11-30: clocks and power domains REFUTED as the cause** `[HW]` (`testing/logs/camtrace-2026-11-30/avs-probe-dump (8).log`, `decoded-live5.txt`). No freeze.
+        - Alignment: a fixed 213.03 s offset across all 3 attempts. The attempt-1 reset wait (driver 215.83–217.83 s) is fully covered by window 1's 20 samples.
+        - Throughout the wait, and already at the boot baseline, all 15 clocks show CLK_OFF clear: ispif_ahb, csi_vfe0/1, csi0/ahb/phy/rdi/pix/phytimer, mclk0, top_ahb, camss_ahb, vfe0/ahb/axi. `camss_top_gdsc` and `vfe_gdsc` are powered. So the PEP does apply the CAMS D0 package.
+        - ISPIF status0/1/2 = 0 in all 61 samples; the mask is programmed (0x08000000). Every ISPIF read went through the clock gate (no 0xDEADC10C).
+        - Conclusion: the ISPIF has clocks and power and still never completes its reset. CSI setup is also ruled out (RE: the original programs CSI only at stream start).
+        - ARM32 vs ARM64 ISP compared `[V]`: the ISPIF code is identical (POWER_ON only logs in both; same reset writes and wait). Not the cause.
+    - **v0.4.6 BUILT 2026-11-30** (Release ARM64, test-signed, DriverVer 0.4.6.0, allowlist + Inf2Cat + verifier PASS; **not yet run on device**). Same read-only probe and timing as v0.4.5, plus:
+      - 12 more CBCRs: CSI1 core/AHB/RDI/pix, CSI2 core/RDI/pix, CSI3 core/RDI/pix, **VFE1 core (0x36AC)** and CPP (0x36B0).
+      - 3 more ISPIF words: +0x000, and the reset-command registers +0x008/+0x00C (behind the same clock gate).
+      - Sample record is now 156 bytes. The decoder is updated and refuses older dumps.
+      - Reading: VFE1 (or CSI1–3) OFF during the wait means that clock is the candidate. The reset bits staying set at +0x8/+0xC shows which sub-block never finishes.
+      - **Device result 2026-11-30** `[HW]` (`avs-probe-dump (9).log`, `decoded-probe6.txt`, `decoded-live6.txt`). No freeze. The reset wait (driver 181.49–183.50 s) is fully covered by window 1.
+        - **VFE1 core ON** (0x4001), CPP ON, CSI2 and CSI3 core/RDI/pix ON. VFE1 is refuted.
+        - **CSI1 core/AHB/RDI/pix OFF** (0x80000000) in every sample, boot included. They are the only camera clocks that are off. But nothing references csi1: not the DSDT, not any original driver's strings. So it was most likely off on Windows 10 Mobile too. Low prior.
+        - ISPIF reset-command registers +0x8/+0xC read **0x00000001** in every sample, including the boot baseline before any reset. The bits the ISP writes (0xF1FFF/0xF1FF9) are not stuck: bits 1–19 read clear, and bit 0 reads 1 at all times (`[H]` a persistent control bit). +0x0 = 0. Status0/1/2 stay 0; the mask is 0x08000000.
+        - Conclusion: as far as the register level shows, the reset command is accepted and its bits clear, but the reset-done status never latches. All clocks with a firmware owner are on.
+    - **v0.4.7 first attempt, 2026-11-30: shutdown bugcheck, not our driver** `[HW]` (`testing/logs/crash-2026-11-30-v047-boot/analyze.txt`).
+      - 0xCE (driver unloaded without cancelling pending operations) in **`qccamflashtertiary8994.sys`**, at graceful shutdown with 8 min uptime.
+      - Stack: `PopGracefulShutdown → EtwShutdown → EtwpStopTrace → EtwpDisableTraceProviders →` the unloaded flash driver.
+      - Cause: the persistent ETW boot session `autosession\LumiaCam` (created by `Enable-CamTrace.cmd`) enables the ISP provider `{62774A98…}`, which the flash drivers also use. The install's front/tertiary rebind unloads the tertiary flash driver, which never unregisters its provider, so stopping the session at shutdown calls into freed code.
+      - The `AvsProbeArmed` write was not yet flushed and was lost, so the next boot ran without the probe. The dump/trace returned stale v0.4.6 data and an empty trace.
+      - The v0.4.7 snapshot code never ran.
+      - **Procedure fix:** delete the boot autologger (`logman delete "autosession\LumiaCam"`; the live `LumiaCamLive` session is enough). After an install, reboot once before arming. After arming, wait ~15 s before rebooting so the hive is flushed.
+    - **v0.4.11 BUILT 2026-12-01: W10M CSI clock-mux at AVS sensor open/close** (Release ARM64, test-signed, DriverVer 11/30/2026 0.4.11.0; Debug + Release: import allowlist, Inf2Cat and package verifier PASS; **not yet run on the device**).
+      - New `source/sensor/csimux.c`. At AVS sensor open (cmd 0x00) it sends exactly what the W10M rear sensor's open sends: platform 0x23201B, then 0x232027 with the 8-byte input `{csid 0, mask 0}`. Close (cmd 0x01) sends 0x23202B `{0}` (4 bytes), then 0x23201F. D0Exit releases a still-held mux and blocks new opens before anything is unmapped.
+      - The platform driver does the mux writes itself (the same calls our detection sweep has made at every boot since v0.2.x). Our driver writes no mux register. Calls run only at PASSIVE (AVS's sensor commands all arrive at IRQL 0 `[HW v0.4.9 AvsLog]`), on the armed rear node, serialized by a wait lock.
+      - Release disassembly checked: open = `0x23201B` (no buffers) then Invoke `0x232027` with 8 zero bytes (`w3 = 8`); close = `0x23202B` with a 4-byte `{0}`, then `0x23201F`.
+      - New **read-only** sampling of the ten CAMSS-top mux registers (0xFDA00020–0x44, CAMP memory resource 2), behind the same CAMSS AHB clock gate as the ISPIF. Samples include the boot baseline and every Camera-app window sample (record now 196 bytes), plus snapshots `MuxBeforeOpen` / `MuxAfterOpen` (first open) and `MuxAfterClose` (first close). These reads are new: the platform never reads these registers. A hang would appear as event 41 on the armed boot or the Camera-app run, and the one-shot arm keeps it from repeating.
+      - Telemetry: `MuxOpenCount`, `MuxCloseCount`, `MuxHeld`, `MuxOpenNested`, `MuxCloseUnmatched`, `MuxSkipped`, the four raw platform statuses, `MuxOpenMs`, `IspifMapped` bit 2 (CAMSS top). `Dump-AvsProbe.cmd` now also queries `Mux*`. `decode_probe_dump.py` decodes 156- and 196-byte records and checks each mux snapshot against the W10M open state.
+      - **Flush race fixed** `[HW]`: on the v0.4.10 run two flush work items overlapped. The older snapshot wrote empty `AvsLog`/`IspifSamples` and an all-zero `AvsCmdCounts` *after* the newer one wrote `AvsLogEntries=7` / `IspifSampleCount=1` (lengths read back over SSH: 0/0 bytes). `LumiaAvsFlushWorkItem` is now serialized by a wait lock, with the snapshot taken inside it.
+      - The v0.4.10 ISPIF write-landing test is retired (result recorded). The only direct MMIO write left is the no-op CSI1 restore guard. 0x232027/0x23202B are renamed `CSI_CLK_MUX_CONFIG`/`CSI_CLK_MUX_RELEASE` and the wrong "rail/clock power enable via PEP" comments in `sensor.c`/`lumia_sensor.h` are corrected.
+      - Success signal: `MuxAfterOpen` = W10M state (selects 0, enables 0xF/0x3F/0x3/0x3/0x3), then ISPIF status0 bit 27 latches in window 1 and the ISP's `ISPIF_CMD_ID_RESET` no longer times out (camtrace). If the mux reads back right and the reset still times out, the mux hypothesis is refuted.
+      - **Device result 2026-12-01: ISPIF RESET FIXED `[HW]`** (`testing/logs/camtrace-2026-11-30/avs-probe-dump-v0411.log`, `decoded-probe11.txt`, `camtrace-live10.etl`, `decoded-live10.txt`; install-time baseline `avs-probe-dump-v0411-install.log`).
+        - Install over SSH: package and System32 hashes verified, all 3 nodes on v0.4.11 (`oem64.inf`). One transient SSH banner timeout after the installer, but no reboot (boot time unchanged). Unarmed reboot clean, armed boot clean (event 1074 only, no 41/1001/6008, no dump).
+        - **Mux, read back on hardware:** boot baseline all ten registers = 0 (the detection teardown state, as predicted). `MuxAfterOpen` = **0 / 0xF / 0 / 0x3F / 0 / 0x3 / 0 / 0x3 / 0 / 0x3**, exactly the W10M open state. `MuxAfterClose` = all 0. Open/close/config/release/activate/deactivate statuses all 0; 3 opens, 3 closes, nothing nested or unmatched. So the reads are real (not read-as-zero), and the platform's release really clears every enable.
+        - **ISPIF reset now completes:** in v0.4.9 the trace line after `ISPIF_CMD_ID_POWER_ON` was a 2.0 s wait ending in `DAL_ispif_reset CameraWaitOnSignal result 0xC`. In v0.4.11 the ISP moves on 0.1 ms later with no error, in **all 3 attempts**. It then opens VFE0, runs `VFE_CMD_ID_RESET` (VFE Reset IRQ fires, "VFE reset completed!"), powers and initializes the CPP, and opens 6 CPP streams. ISPIF POWER_OFF is clean, so retries no longer hit 0x2F. **Root cause confirmed:** the missing W10M CSI clock-mux configuration at sensor open. It is the only functional change at open; every build from v0.4.1 to v0.4.10 timed out.
+        - `IspifResetDoneSeen` stays 0 only because of sampling time: each attempt now fails and closes the sensor ~18 ms after open, before the first sample at +50 ms. The samples also show mask +0x208 = 0 after the session, where it was 0x08000000 before. The trace is the authoritative record of the reset.
+        - **New failure, one layer up:** `CCameraEngine::SelectTuningData` → `GetChromatixDataFromDriver failed with result 20` → `OnInitialize` 0xE8010014. Result 20 = 0x14, our canned "unsupported". AVS now sends sensor commands never seen before: **0x21** (out 8), **0x09** (in 16 `01000000 00000000 04030100 0080ffff…`, out **59476**) and **0x06** (in 12 `01000000 00000000 04030000`, out 59476). Then it closes. These are the chromatix tuning-data requests (59476 = 0xE854 bytes; 0x0304 looks like a chromatix version `[H]`).
+        - Flush fix confirmed: `AvsLog` and `AvsCmdCounts` are complete after two flushes at install, the exact pattern that emptied them in v0.4.10.
+        - **Next:** recover sensor commands 0x21 / 0x09 / 0x06 from the ARM32 rear sensor driver: reply layout, and where the W10M driver gets the 59476-byte chromatix block. Then supply them in the probe.
+    - **Chromatix RE, 2026-12-01 `[V]`** (`reverse-engineering/reports/CHROMATIX_TUNING_DATA.md`).
+      - `SelectTuningData` needs, all with exact sizes:
+        - 0x09 (fallback 0x06): main chromatix, 0xE854;
+        - 0x08: VFE common, 0xAC6C;
+        - 0x4D: CPP, 0x884C.
+        - 0x07 (AF, 0xBC8) is skipped while our caps report fixed focus.
+        - 0x21 is tolerated as 0x14, and W10M also returns 0x14 for it.
+      - The W10M ARM32 rear sensor (dispatcher `FUN_00402138`) serves these by memmove from three static `.data` tables: 0x4524F8 (0xE854, for cmds 6/9, after checking request version == 0x0304), 0x43F038 (0xAC6C, cmd 8) and 0x449CA8 (0x884C, ARM32 cmd **0x72** = ARM64 **0x4D**).
+      - No relocations inside the tables (plain data), referenced only by the dispatcher, header version 0x0304 matches AVS's requests. SHA-256 of each table is recorded in the report.
+      - Neither the ARM64 sensor stub (7,936 bytes) nor AVS contains them.
+      - New read-only helper script `reverse-engineering/ghidra/scripts/CameraXrefs.java`.
+      - **Proposed v0.4.12 (needs approval):** build-time extraction of the three tables from the read-only W10M binary (hash-verified, proprietary, kept under `build/`), and probe replies for 0x09/0x06/0x08/0x4D with the ARM32 size/version checks.
+    - **v0.4.12 BUILT 2026-12-01: W10M chromatix tables** (Release ARM64, test-signed, DriverVer 11/30/2026 0.4.12.0; Debug + Release: import allowlist, Inf2Cat and verifier PASS; **not yet run on the device**). Everything from v0.4.11 is unchanged.
+      - New `tools/gen_chromatix_tables.py`, run by `build-sensor.ps1`. It reads the read-only `woa\MainOS-drivers\qccamrearsensor_primarySMIApp8994.sys` and checks:
+        - file SHA-256 `14230B5B…6A99`;
+        - ARM32 PE32 image, each table in `.data` and fully backed by raw bytes;
+        - no base relocation inside any table;
+        - header version 0x0304;
+        - each table's SHA-256.
+
+        It then writes `build/generated/lumia_chromatix_tables.h` (138,508 bytes of proprietary data; not redistributed). A wrong source file is refused (tested with the front sensor binary; no output written).
+      - `avsprobe.c` answers **0x09** (in 0x10) and **0x06** (in 0x0C) with the main table (0xE854) after checking request version == table version, **0x08** with VFE common (0xAC6C) and **0x4D** with CPP (0x884C). Each needs the exact in/out sizes, else 0x0E; missing buffers always give 0x0E (stricter than W10M cmd 9). 0x07 and 0x21 stay 0x14, as on W10M.
+      - The Release SYS grew 57,952 → 197,216 bytes. All three tables are present byte-exact, exactly once, in its `.rdata` (checked against the source binary).
+      - Verifier: generator provenance and hashes, header included only by `avsprobe.c`, the exact case → table/size mapping, 0x07/0x21 not handled, size/version checks before the copy.
+      - Expected on device: both `SelectTuningData` passes succeed (AvsLog shows 0x09 → 0, 0x08 → 0, 0x4D → 0) and `OnInitialize` moves past 0xE8010014 to the next stage; the camtrace shows the next blocker. `[H]` whether the ARM64 3A/ISP code accepts the ARM32-built tables is still to be seen.
+      - **Device result 2026-12-01: camera core init SUCCEEDS, then the phone CRASHES in the SMMU driver `[HW]`** (`reverse-engineering/reports/VCM_SMMU_ACTIVATION_CRASH.md`, `testing/logs/crash-2026-11-30-v0412-camera/`).
+        - Install (oem153, hashes verified), unarmed reboot and armed boot were clean. Opening the Camera app froze the phone. Kernel-Power 41 + 6008, then it rebooted itself into a probe-off boot (one-shot arm). Kernel **triage** dump written.
+        - Bugcheck **0x3D** in `qcsmmu8994`, entered via `KiKernelSp0SystemErrorHandler` (ARM64 SError = bus abort).
+        - Stack: AVS `CPin::SetState` STOP→ACQUIRE → `CPreviewPin::AcquireResources` → `CCaptureFilter::AcquireFilterResources` → **`VcmManager::ActivateVcm`** → SMMU `SetState(1)`. The abort is on the **read of a context bank's SCTLR** in the camera SMMU (MMU1, 0xFDA44000) at `qcsmmu8994+0x76B8`.
+        - **`ActivateVcm` is reached only after `OnInitialize` succeeds `[V]`:** the W10M chromatix tables were accepted and camera-core init completed on WOA for the first time.
+        - Why the SMMU register read aborted is open: VFE power/clock timing vs a secure (XPU) context bank. The triage dump lacks the SMMU context. Session telemetry and trace were lost (not flushed before the freeze).
+        - Next: RE the SMMU `SetState` path and the ISP's 0x232007 handler. Then (approval needed) crash-proof telemetry, ETW flush timer and a kernel memory dump setting before any re-test. Do not re-arm v0.4.12 for another Camera run as-is.
+      - **SMMU RE, 2026-12-01 `[V]`** (`VCM_SMMU_ACTIVATION_CRASH.md` section 6; separate Ghidra project `reverse-engineering/ghidra/smmu`).
+        - `SetState(1)` reprograms the SMMU directly unless the instance is secure.
+          - Secure means global XPUE (all SMMUs = 1) **and** a secure bank in `CTXI`.
+          - MMU1's `CTXI` is `{3,0,0,0}`, so the firmware selects the direct path by design. **XPU explanation ruled out.**
+        - On MSM8994 (SoC ID 0xCF → variant 5) the direct path writes an 18-entry implementation-register table into MMU1 page 2, then reads page 2 +0x0 for the halt request. The abort was raised at that read; it may come from a just-posted table write.
+        - The W10M ARM32 SMMU driver has the **identical** MMU1 table and logic, so the difference is the hardware state at access time, not the SMMU code.
+        - The ISP's 0x232007 activation is a ref-counted, blocking `PoFxActivateComponent` for components 0/2/3; our boot-time call already holds the first reference.
+        - Leading hypothesis: the VFE domain/clock was not actually on at `ActivateVcm`. MMU1 has never been read by us.
+        - Proposed v0.4.13 diagnostic (approval needed): a one-shot read-only MMU1 probe at boot behind a full VFE-domain gate, plus VFE-domain samples on every AVS call made crash-proof with `ZwFlushKey`.
+    - **v0.4.13 BUILT 2026-12-01: MMU1/VFE-domain diagnostic** (Release ARM64, test-signed, DriverVer 11/30/2026 0.4.13.0, SYS SHA-256 `3BFAD9BF…64E6`; Debug + Release: allowlist, Inf2Cat and verifier PASS; **not yet run on the device**). v0.4.12 behaviour is unchanged (chromatix, mux, probe).
+      - **One-shot read-only MMU1 probe** at the armed boot's first GETFNTABLE, right after the baseline sample. It maps 0xFDA44000 (3 pages) and reads **GR0 IDR0 (+0x20)** and **page 2 +0x0** (the read that aborted in v0.4.12).
+        - Gate: only when top_ahb, camss_ahb, vfe_ahb and vfe_axi report CLK_OFF clear **and** vfe_gdsc reports PWR_ON. Otherwise stage 0x10 = skipped.
+        - Before each read, a breadcrumb (`Mmu1ProbeStage` 1/2) is written and **flushed** to disk. After a bus abort the reboot therefore still shows how far it got. Stage 3 = both reads returned.
+        - No MMU1 write anywhere. Release disassembly checked: two loads, breadcrumb calls before each, stores only to the context or stack.
+      - **VFE-domain state on every AVS call:** top_ahb, camss_ahb, vfe_ahb, vfe_axi, vfe0 and vfe_gdsc (MMCC offsets read since v0.4.5), slot-aligned with AvsLog (`AvsVfe`).
+      - **Crash-proof telemetry:**
+        - `ZwFlushKey` after every flush.
+        - After the first successful 0x4D, every AVS call writes a flushed `AvsLastCall` record {seq, time, cmd, status, VFE domain} synchronously (≤ 256 per boot).
+        - Mappings are detached under `AvsLock` before unmapping, because AVS calls read the MMCC page under that lock.
+      - Decoder prints the MMU1 stage/values, the last 40 AVS calls with the VFE-domain state, and `AvsLastCall`. The dump script also queries `Mmu1*`.
+      - Test plan:
+        1. Install, unarmed reboot.
+        2. Arm and reboot: this runs the MMU1 probe; a hang reboots with the probe off.
+        3. Only if step 2 is clean and the user agrees: the Camera app with `logman … -ft 1`. It is expected to crash like v0.4.12, now leaving the VFE-domain state on disk.
+      - **Device result 2026-12-01: MMU1 IS READABLE with the VFE domain on `[HW]`** (`testing/logs/camtrace-2026-11-30/avs-probe-dump-v0413-boot.log`).
+        - Install over SSH (oem194; package and System32 hashes verified). `pnputil` returned 3010, so the rear rebind was deferred and the installer's arm was not consumed; it was cleared before an unarmed reboot. Unarmed boot clean: v0.4.13 running, all nodes up, no 41/1001/6008, no new dump. Armed boot clean: event 1074 only.
+        - Probe: **stage 3, both reads returned.**
+          - **IDR0 = 0x78034404**: a valid SMMUv2 IDR0 with SMS (bit 27, checked by the SMMU driver itself), S1TS/S2TS/NTS and NUMSMRG = 4.
+          - **Page 2 +0x0 = 0x00000008**, the register whose read aborted in v0.4.12. `[H/S recalled]` MICRO_MMU_CTRL with IDLE set and no halt request.
+          - Gate at the time: top_ahb 0x1, camss_ahb 0x20008001, vfe_ahb 0x1, vfe_axi 0x4FF1 (all CLK_OFF clear), vfe_gdsc 0xA0282000 (PWR_ON).
+        - **Conclusion:** the camera SMMU's registers, page 2 included, are accessible whenever the VFE domain is on. The v0.4.12 SError therefore means that at `ActivateVcm` time the VFE domain or one of its clocks was off (leading), or that one of the posted page-2 table writes was refused (less likely; the identical W10M driver writes the same table).
+        - Next (needs the user's OK; expected to crash like v0.4.12): one Camera-app run on an armed boot with `logman … -ft 1`, so the flushed `AvsLastCall`/`AvsVfe` records show the VFE-domain state milliseconds before `ActivateVcm`.
+      - **Camera run 2026-12-01 (user-approved, expected crash): ROOT CAUSE FOUND `[HW]` + `[V]`** (`testing/logs/crash-2026-11-30-v0413-camera/`; `VCM_SMMU_ACTIVATION_CRASH.md` section 7).
+        - Same freeze and reboot (41 + 6008; minidump 0 bytes). The live trace did not start because SSH was unreachable at that moment. **The flushed records survived:** the last AVS call was seq 179, cmd 0x16, status 0, sensor still open. The VFE domain was fully on at that call and the 12 before it, so it did not drop. (Refutes the "VFE domain off" idea.)
+        - The crash return address follows the **third** `SetState` in `ActivateVcm`, made only on MSM8994. `FUN_1401f52a8` shows the three interfaces are MMU1 (VFE, 0xFDA44000), MMU5 (0xFDA84000) and **MMU6 (0xFD864000)**. **The faulting SMMU is MMU6.**
+        - **The W10M ARM32 AVS never references MMU6** (only MMU1/MMU5). The WOA ARM64 AVS adds it on MSM8994.
+        - MMU6 has no `_DEP`/PEP owner. Its IRQs neighbour VFE0's FD interrupt, so `[H]` it is the face-detection SMMU. The firmware's VFE0 component-0 package pulses `VDD_FD` on then off (action 2 = disable). So the WOA AVS reprograms an SMMU whose power domain this firmware leaves off → SError.
+        - Next: confirm with read-only FD GDSC/clock sampling. Then either power the FD domain around sensor open (a write; needs approval) or find a supported way for AVS to skip MMU6 (RE first).
+      - **MMU6/FD RE, 2026-12-01 `[V]`** (`VCM_SMMU_ACTIVATION_CRASH.md` section 9).
+        - The firmware never clocks FD: no `camss_fd_*` clock in any PEP package, and `VDD_FD` is only pulsed on/off.
+        - **AVS cannot skip MMU6.** Its type 0xCF is read from hardware (TLMM 0xFD510000+0x2028 part number, 0xFD480000+0x28000 SoC version) and looked up in a built-in table.
+        - Failing or disabling MMU6 would make AVS call a NULL interface pointer: the third acquisition result is ignored, and a failure clears all slots.
+        - Remaining fix path: make MMU6 reachable by powering the FD domain. `[S]` FD GDSC/CBCRs at MMCC page offsets 0xB64–0xB74 (inside the page we already read).
+        - Proposed v0.4.14: read-only FD GDSC/clock sampling to confirm. Then v0.4.15 (write, approval): power FD around sensor open.
+    - **v0.4.14 BUILT 2026-12-01: read-only FD-domain sampling** (Release ARM64, test-signed, DriverVer 11/30/2026 0.4.14.0, SYS SHA-256 `39C2A2AA…F78A`; Debug + Release: allowlist, Inf2Cat and verifier PASS; **not yet run on the device**).
+      - The per-AVS-call VFE-domain snapshot (`AvsVfe`, `AvsLastCall`) grows from 6 to 12 MMCC values. Added: `fd_gdsc` GDSCR 0xB64, `fd_core` 0xB68, `fd_core_uar` 0xB6C, `fd_axi` 0xB70, `fd_ahb` 0xB74 and the FD RCG CMD 0xB00. These are MMCC page offsets `[S, recalled]` from mmcc-msm8994, **unverified**; this build only reads them.
+      - New boot baseline `VfeDomainBoot` (the same 12 values once, at the first GETFNTABLE). The decoder prints raw and decoded values so the GDSCR/CBCR shape can be checked.
+      - Still no new MMIO write (verifier: one write site, the inert CSI1 restore). The MMU1 probe and flushed telemetry from v0.4.13 are unchanged.
+      - Test plan: install, unarmed reboot, armed boot (no Camera app needed). Expected: the values look like a GDSCR/CBCRs, `fd_gdsc` collapsed and the FD clocks off.
+      - **Device result 2026-12-01: FD DOMAIN CONFIRMED OFF; offsets verified by shape `[HW]`** (`testing/logs/camtrace-2026-11-30/avs-probe-dump-v0414-boot.log`).
+        - Install (oem195, hashes verified; `pnputil` 3010, installer arm cleared), unarmed reboot clean, armed boot clean (1074 only). The 20:56 event 1001 is the deferred report of the v0.4.13 Camera crash: bugcheck **0x3D**, as in v0.4.12.
+        - Boot baseline and all 7 AVS calls:
+          - **`fd_gdsc` = 0x00282001**: PWR_ON clear and SW_COLLAPSE set (collapsed). The same 0x282000 config fields as `vfe_gdsc` 0xA0282000 confirm it is a GDSCR.
+          - `fd_core`/`fd_core_uar`/`fd_axi` = 0x80000FF0 and `fd_ahb` = 0x80008000: CBCRs with CLK_OFF set and not enabled. FD RCG CMD = 0x80000000 (root off).
+          - The VFE domain was on throughout. MMU1 probe stage 3 again.
+        - **Conclusion:** MMU6's power domain (FD) is collapsed and unclocked, matching the root cause. The recalled mmcc-msm8994 offsets (0x3B64 GDSC, 0x3B68/0x3B6C/0x3B70/0x3B74 CBCRs, 0x3B00 RCG) are confirmed by their register shape.
+        - Next (write, needs approval): v0.4.15 powers FD at the first AVS sensor open, before `ActivateVcm`.
+    - **v0.4.15 BUILT 2026-12-01: FD domain power-up at sensor open, the MMU6 fix attempt** (user-approved hardware write; Release ARM64, test-signed, DriverVer 11/30/2026 0.4.15.0, SYS SHA-256 `4FCB4BCC…CB81`; Debug + Release: allowlist, Inf2Cat and verifier PASS; **not yet run on the device**).
+      - `LumiaFdDomainPowerUp` (`ispifprobe.c`) runs once per driver load at the first AVS sensor open (cmd 0x00), after the MMCC map and **before** the mux/`ActivateVcm` path. PASSIVE, armed rear node only.
+      - **Writes:**
+        - `fd_gdsc` (MMCC 0x3B64) := before & ~SW_COLLAPSE, then poll PWR_ON for up to 50 ms.
+        - **Only if PWR_ON:** `fd_ahb`/`fd_axi`/`fd_core`/`fd_core_uar` CBCRs (0x3B74/0x3B70/0x3B68/0x3B6C) := before | CLK_ENABLE, then poll CLK_OFF clear for up to 50 ms.
+        - A flushed breadcrumb (`FdPowerStage` 1/2) precedes each step. Stage 3 = done, 0x20 = GDSC timeout (clocks untouched), 0x21 = clock timeout.
+      - **No restore:** FD stays on until reboot, so the SMMU driver never sees MMU6 collapse under it. The one-shot arm means the next normal boot starts with FD off.
+      - Telemetry: `FdGdscBefore`/`After`, `FdClkBefore`/`After`, poll times, `FdPowerMs`. The per-call snapshot still carries the FD domain, so any later collapse shows up.
+      - Verifier: exactly two new write sites with those exact bit operations on the four FD offsets; clocks only after PWR_ON; breadcrumbs before writes; one-shot; hook order. Release disassembly checked: `and #0xFFFFFFFE` → GDSC store, `orr #1` → CBCR store, breadcrumb calls before each.
+      - Test plan: install, unarmed reboot, arm, reboot, then the Camera app with `logman … -ft 1`. Pass = no 0x3D crash, `FdPowerStage` 3, and AVS goes past `ActivateVcm` (new sensor commands / trace lines).
+      - **Device result 2026-12-01: MMU6 CRASH FIXED; the preview pin reaches PAUSE and StartVideo `[HW]`** (`testing/logs/camtrace-2026-11-30/avs-probe-dump-v0415.log`, `decoded-probe15.txt`, `camtrace-live13.etl`, `decoded-live13.txt`).
+        - Install (oem196, `pnputil` 0, hashes verified), unarmed reboot clean, armed boot clean. The user opened the Camera app: **no freeze, no crash event** (newest 41/1001/6008 is still the old 20:56 report).
+        - **FD power-up stage 3:** `fd_gdsc` 0x00282001 → **0xA0282000** (PWR_ON after 1 ms). `fd_ahb` 0x80008000 → 0x20008001, and `fd_axi`/`fd_core`/`fd_core_uar` 0x80000FF0 → 0x00000FF1 (all running).
+        - **Trace, all 3 attempts:**
+          - ISPIF reset and VFE0 reset complete.
+          - `OnInitialize` succeeds.
+          - **`VcmManager::ActivateVcm` succeeds** (`m_nVcmActivateCount = 1`).
+          - The preview pin goes **STOP → ACQUIRE → PAUSE** (first time ever).
+          - On PAUSE → RUN, `CCaptureFilter::StartVideo` → `OnConfigureVideo` fails: "Error sending video capture resolution with result 20" and "Error configuring Service: Configurer Type: 42, Result 20" → SetState 0xE8010014.
+          - Clean teardown: ISPIF POWER_OFF, `DeactivateVcm` (count 0), close. No crash with FD left on.
+        - Probe log, last attempt: chromatix served twice (0x09/0x08/0x4D, full sizes, status 0). The run-phase commands answered 0x14 are **0x12** (out 0x24) and **0x4B** (in 8 = `{0,0}`, no output). The configurer burst also gets 0x14 for 0x23–0x46, including **0x2A** (= configurer type 42).
+        - **Root cause of the v0.4.12/13 crashes confirmed fixed by powering FD.** Next blocker: the video-configuration sensor commands (`OnConfigureVideo`: video capture resolution, configurer type 42). Our probe still answers them with canned 0x14.
+    - **Video-config RE, 2026-12-01 `[V]`** (`reverse-engineering/reports/VIDEO_CONFIG_PREVIEW_CONFIGURER.md`).
+      - In `OnConfigureVideo` (`FUN_14001ff58`), "send video capture resolution" = sensor-service `+0x108` = **cmd 0x4B**. It is only logged, not fatal.
+      - The fatal step is configurer type 0x2A = **`Camera::Core::Sensor::CPreviewConfigurer::Configure`** (`FUN_140041518`). After a 0x14-tolerant sub-configurer chain it SETs a 0x28-byte preview request through the helper member initialised as **`Init(device, 0x3C)`**.
+      - That class's Init does a **0x3C GET (out 0x28)** and disables the command **only if the reply is 0x14**. When disabled, the SET returns 0x14 internally, without a sensor call.
+      - The phone shows exactly that: `0x3C in 0 out 40 → 0x14` in every session, and no 0x3C SET reaching the probe.
+      - The W10M ARM32 sensor has no 0x3C. Its 0x3D `ConfigResolution` takes 0x30 bytes, so this is an API-revision difference.
+      - Proposed v0.4.16 (approval needed): probe answers 0x3C GET (status 0, 40 zero bytes) and 0x3C SET (status 0, request recorded). Expected: `OnConfigureVideo` proceeds to tuning/3A/"Configure VFE" and probably stream start. No image yet.
+    - **v0.4.16 BUILT 2026-12-01: canned sensor cmd 0x3C preview request** (Release ARM64, test-signed, DriverVer 11/30/2026 0.4.16.0, SYS SHA-256 `8CA01180…929B`; Debug + Release: allowlist, Inf2Cat and verifier PASS; **not yet run on the device**).
+      - `LumiaAvsPreviewRequest` answers **0x3C GET** (In none, Out 0x28) with 40 zero bytes and status 0, so AVS keeps the command enabled. It accepts the **0x3C SET** (In 0x28, no out) with status 0 and records it (`Avs3CRequest`, `Avs3CGetCount`/`Avs3CSetCount`). Any other size gives 0x0E. No hardware touched (verifier-enforced).
+      - Everything from v0.4.15 is unchanged (FD power-up, chromatix, mux, diagnostics).
+      - Test: same procedure (install, unarmed reboot, armed boot, trace, Camera app). Pass = `OnConfigureVideo` gets past configurer 42, `Avs3CSetCount` > 0, and the next AVS stage shows in the trace.
+      - **Device result 2026-12-01: "Configure Sensor" passes; now stops in "Configure VFE" `[HW]`** (`avs-probe-dump-v0416.log`, `decoded-probe16.txt`, `camtrace-live14.etl`, `decoded-live14.txt`).
+        - Install (oem197, hashes verified; `pnputil` 3010, arm cleared), unarmed reboot clean, armed boot clean. Camera app: **no crash** (no new 41/1001/6008).
+        - FD power-up stage 3 again. 3 opens / 3 closes.
+        - **0x3C:** 3 GETs and 3 SETs reached the probe. Recorded request: capture type 1 (preview); +0x0C 0x300, +0x10 0x384; +0x14 1; +0x18 1, +0x1C 0x8235 (= 33333, `[H]` frame time µs = 30 fps); scales 1.0/1.0.
+        - **Trace:**
+          - `OnConfigureVideo`: "Configure Sensor Starts" → (0x4B resolution send still 0x14, non-fatal) → **"Configure Sensor Ends"** (sensor `CPreviewConfigurer` now passes).
+          - Then tuning-cache/AEC warnings, then **"Configure VFE Starts"**.
+          - The ISP rejects it: **"VFE0: VFE PIX interface frequency 0 invalid"** (`vfe_drv_config.c:1444`), VFE cmd 0xB7 → 0x0E. AVS: `CPreviewConfigurer::ConfigureISPIF failed = 14` → configurer 42 result 14 → `StartVideo` fails, SetState 0xE801000E. Clean teardown.
+        - **Next blocker:** the VFE needs a non-zero PIX interface frequency, i.e. the sensor's pixel rate. `[H]` AVS derives it from sensor timing replies we still answer with zeros: 0x15 (0x14 B), 0x16 (0x44 B), 0x17 (0x38 B), 0x28 (0x0C B), and the mode list's rate field. The W10M sensor filled those geometry/timing blocks from the selected DCC mode (`ConfigResolution`). Next: RE which reply field feeds the VFE PIX frequency, and fill it from the DCC mode.
+    - **Pixel-rate RE, 2026-12-01 `[V]`** (`reverse-engineering/reports/VFE_PIX_FREQUENCY_SENSOR_CHANNELS.md`).
+      - The ISP (`FUN_14007c370`) requires VFE cmd 0xB7's frequency word non-zero and ≤ `ctx+0x1B0C`. `[H]` That bound is 600 MHz, the top DSDT VFE0 P-state.
+      - AVS's `ConfigureISPIF` (`FUN_1400a2050`/`FUN_1400a22f0`/`FUN_1400a2978`) takes it from **sensor cmd 0x11's per-channel table** (16 × 0x24). Pixel entry field +0x08 = data rate → 0xB7 frequency. Our probe answered 0x11 with 0x14, so it was zero.
+      - W10M `ConfigResolution` filled the table: rate = `(DDR/bpp)·lanes·2`, scaled by `(width+32)/(width+mode+0x890)` on most revisions; CSID, CID, type, W, H, DT from the DCC mode.
+      - For DCC mode 4: 2672×1504 RAW10, 4 lanes, link 4608 Mbps → **460,800,000 px/s** unscaled (matches the PLL-derived 460,688 kHz; below 600 MHz). RAW10 DT = 0x2B `[S]`.
+      - **v0.4.17 BUILT 2026-12-01 (Release, test-signed, DriverVer 0.4.17.0; `.sys` SHA-256 550913A1…327A; verifier PASS Debug + Release; NOT yet tested on the phone).**
+        - The generator exports `LUMIA_DCC_MODE_PIX_RATE_PPS` = 4608 Mbps / 10 = 460,800,000, cross-checked against the PLL rate and bounded at 600 MHz.
+        - The probe answers cmd 0x11 (In none, Out exactly 0x240) with entry 0 = `{CSID 0, CID 0, 460800000, PIXEL, 0, 2672, 1504, 0, 0}`. Canned, no hardware.
+        - Extra RE done during the build `[V]`:
+          - AVS fetches 0x11 again at ConfigureISPIF (settings vt+0x6D8 → sensor +0xA0), right after cmd 0x22 = the dual-VFE split threshold (vt+0xBC8 → sensor +0x110). 0x22 stays 0x14 like W10M; AVS then uses the VFE capability.
+          - +0x1C csiDT is an AVS enum read only on RDI records, so it is 0, not the MIPI 0x2B proposed earlier.
+          - `FUN_1400a21d8` takes the highest PIXEL rate (`[H]` VFE clock vote).
+        - Expected on the phone: no "PIX interface frequency 0", and "Configure VFE" completes. If the ISP rejects 460.8 MHz, the next candidate is the W10M line-buffer scaling (≈207 Mpx/s, `[H]`).
+      - **v0.4.17 HARDWARE RESULT, 2026-12-01 `[HW]`** (`testing/logs/camtrace-2026-11-30/avs-probe-dump-v0417.log`, `camtrace-live15.etl`):
+        - Installed as oem198.inf. Armed boot; Camera opened three times; **no crash**, no new event or minidump.
+        - Cmd 0x11 → 0 twice per session; 0x22 → 0x14.
+        - The ISP logs **`VFE PIX interface frequency set 460800000 success`** three times, and ISPIF INTF_CFG (VFE cmd 0x1F8) runs. **ConfigureISPIF passes**; all v0.4.16 ISP errors are gone.
+        - **Next blocker:** `CPreviewConfigurer::ConfigureOperation failed = 1`. `[V]` `FUN_1400af6d0` fills (`FUN_1400c65a8`) and sends **VFE cmd 8 (0x20 B, operation config: bit depth, Bayer order, …)**. The ISP never logs cmd 8, so the fill fails before the send. The step returning 1 is not identified (candidates: `FUN_1400c6790`, settings vt+0xA90/+0x818). Next: RE ConfigureOperation.
+      - **ConfigureOperation RE, 2026-12-01 `[V]`** (`reverse-engineering/reports/VFE_OPERATION_CONFIG.md`).
+        - **Root cause:** `FUN_1400c6790` returns 1 unless the **sensor cmd 0x10** reply +0x00 ∈ 1..4. Since v0.4.1 the probe answers 0x10 with zeros and status 0.
+        - **W10M reply = `{ctx+0x6C, CSID}` = `{3, 0}`.** `FUN_0040a4b8` sets ctx+0x6C = 3 unconditionally, and W10M gates its MIPI CSI setup on `== 3` (`[H]` 3 = MIPI CSI-2).
+        - Also: the W10M pixel channel csiDT is 3, not 0. Our module has 3 channels (PIXEL, plus top/bottom embedded RDI, csiDT 6/7).
+        - Proposed v0.4.18: cmd 0x10 → `{3, 0}` and pixel csiDT 3. Canned.
+        - **The next blocker is already visible:** ConfigureCAMIF (`FUN_1400946e8`) returns 1 unless the cmd 0x17 sync fields are valid (+0x00 ∈ 1..3, +0x08/+0x0C ∈ {1,2}). It takes the CAMIF window from cmd 0x16 (+0x08..+0x1C). Both are still zeros. W10M fills them from the SMIA++ `p_mode` frame format (black/dummy pixels) and mode +0x84/+0x88/+0x8C, which are not decoded yet.
+      - **CAMIF RE, 2026-12-01 `[V]`** (`reverse-engineering/reports/VFE_CAMIF_SENSOR_GEOMETRY.md`):
+        - **W10M cmd 0x17 = `{1, 1, 2, 2, 0…}`:** `FUN_00406b20` sets mode +0x88/+0x8C = 2 unconditionally, and +0x84 = 1 while global 0x831EBC = 0 (zero-initialised; only read). This passes the CAMIF checks.
+        - **cmd 0x16:** the ARM64 layout equals ARM32 for +0x00..+0x1C (verified via `FUN_1400ad720`; end-exclusive window).
+          - W10M fills it from the mode entry: frame/line length, CSI W/H including black/dummy, first line/pixel, end line/pixel.
+          - The black/dummy counts come from the **sensor's SMIA++ frame-format descriptors (0x0040/0x0041/0x0042+)**, parsed by `FUN_004107d8` at library init. Mode records come from the DCC register lists (crop 5344×3008, 2×2 binning → 2672×1504, line length 6024; frame length not in the DCC).
+          - We have never read those descriptors.
+        - **Hazard:** AVS traps zero divisors with a kernel `SoftwareBreakpoint`, so zero replies used as divisors later could crash.
+        - **Proposed v0.4.18 (approval needed):**
+          - cmd 0x10 `{3,0}` and pixel csiDT 3;
+          - a read-only CCI read of the frame-format descriptors at detection, parsed by a port of `FUN_004107d8`;
+          - cmd 0x16 window from them;
+          - cmd 0x17 `{1,1,2,2}`.
+          - 0x15 to review next.
+      - **v0.4.18 BUILT 2026-12-01** (Release, test-signed, DriverVer 0.4.18.0; `.sys` SHA-256 A8F3640C…02EF; verifier PASS Debug + Release; **NOT yet tested on the phone**).
+        - cmd 0x10 `{3,0}`, cmd 0x17 `{1,1,2,2}`, pixel csiDT 3.
+        - cmd 0x16 CAMIF window from the new **read-only** SMIA++ frame-format read (`frameformat.c`, a line-for-line port of W10M `FUN_004107d8`, run right after detection), using line length 6024 and frame length 4106.
+        - Telemetry: `FrameFormat*` in Detection; `AvsWindow*` on the AVS flush.
+        - Expected: ConfigureOperation and ConfigureCAMIF pass. The phone test also yields the sensor's real frame-format descriptors.
+      - **v0.4.18 HARDWARE RESULT, 2026-12-01 `[HW]`** (`testing/logs/camtrace-2026-11-30/avs-probe-dump-v0418.log`, `camtrace-live16.etl`):
+        - **No crash.**
+        - Sensor frame format (first read): type 2; visible 5344 columns; rows = 4 embedded + 4016 visible; no black/dummy. ⇒ CAMIF window 0..2671 × 0..1503, served 490×.
+        - **ConfigureOperation passes** (the ISP processes OPERATION_CONFIG). CAMIF receives `width=2672, height=1504`.
+        - **New stop:** `SetState() failed: 0xC0000094` (STATUS_INTEGER_DIVIDE_BY_ZERO; caught by AVS, no bugcheck) inside the CAMIF fill.
+        - `[V]` The only divide traps on that path are in `FUN_140094310`: the smallest width/height of the enabled VFE outputs (settings vt+0xA90 records 1–3) is 0.
+        - `[H]` Candidates: an output sized from sensor data still zero (cmd 0x16 +0x20/+0x24 output W/H, +0x2C/+0x30 crop, cmd 0x15).
+        - Next: RE settings vt+0xA90 output records.
+      - **Zero-output RE, 2026-12-01 `[V]`** (`reverse-engineering/reports/VFE_OUTPUT_SIZE_CLAMP.md`):
+        - Both output-record providers (settings vt+0xAB0 `FUN_14004e2e8`, vt+0xAB8 `FUN_14004cb08`) **clamp every output to sensor cmd 0x16 +0x2C/+0x30** (asm-checked). v0.4.18 left those zero, so the outputs became 0×0 and `FUN_140094310` divided by zero.
+        - The ARM64 0x16 layout equals W10M's first 0x44 bytes (each reader's use matches): +0x20/+0x24 output 2672×1504, +0x2C/+0x30 crop 5344×3008, +0x3C/+0x40 float binning 2.0/2.0.
+        - cmd 0x15 +0x00 is the sensor frame interval read by the frame-drop configurer: the likely next gap. Actual stream interval ≈ 53,690 µs (4106 × 6024 / 460.69 MHz).
+        - Proposed v0.4.19 (approval needed): fill 0x16 +0x20..+0x40 (the fix), plus 0x15 +0x00/+0x04 frame interval.
+      - **v0.4.19 BUILT 2026-12-01** (Release, test-signed, DriverVer 0.4.19.0; `.sys` SHA-256 6146D5A2…5FA8; verifier PASS Debug + Release; **NOT yet tested on the phone**).
+        - cmd 0x16 +0x20..+0x40 = `{2672, 1504, 0, 5344, 3008, 0, 0, 2.0f, 2.0f}` (W10M layout; crop = VFE output clamp).
+        - cmd 0x15 = `{53691 µs, 53691 µs, 0, 0, 0}`.
+        - All values are generated from the DCC mode. Canned, no hardware.
+        - Expected: no divide-by-zero; CAMIF completes; AVS continues to CDS/scalers/clamp/frame drop.
+      - **v0.4.19 HARDWARE RESULT, 2026-12-01 `[HW]`** (`testing/logs/camtrace-2026-11-30/avs-probe-dump-v0419.log`, `camtrace-live17.etl`):
+        - **No crash, but the camera never started.** Only the 7 boot detection calls happened; there was no sensor call during the session (no open, no 0x3C, no VFE config). The app created the filter and pins 3× and never asked for preview.
+        - User report: the Camera app crashed on the first launch; the second launch showed "There was a problem starting the camera". Application log: one **MoAppHang** (WindowsCamera, 05:07:47 UTC), the only one in 24 h.
+        - The only difference: the still pin is created at **4160×3120** (v0.4.18: 0×0).
+        - `[V]` **W10M zeroes 0x15/0x16 at open (`FUN_00404790`) and fills them only in ConfigResolution**, so its crop clamp was 0 before configuration, like v0.4.18. v0.4.19 served configured values from boot.
+        - Proposed v0.4.20 (approval needed): serve 0x15/0x16 as zeros until the first cmd 0x3C SET of the session (reset at cmd 0x00 open), then the v0.4.19 values.
+      - **v0.4.20 BUILT 2026-12-01** (Release, test-signed, DriverVer 0.4.20.0; `.sys` SHA-256 23C62D57…B093; verifier PASS Debug + Release; **NOT yet tested on the phone**).
+        - cmd 0x15/0x16 = zeros until the session's first 0x3C SET (cleared at 0x00 open), then the v0.4.19 values.
+        - Telemetry: `AvsConfiguredSets/GeometryGated/RateGated/RateServed`.
+        - Expected: still pin 0×0 again, preview requested, CAMIF with crop 5344×3008.
+      - **v0.4.20 HARDWARE RESULT, 2026-12-01 `[HW]`** (`testing/logs/camtrace-2026-11-30/avs-probe-dump-v0420.log`, `camtrace-live18.etl`):
+        - No crash; no app error reported. The gate works (0x15/0x16 zeros at detection) and the still pin is 0×0 again.
+        - **Still no preview** (`AvsCallTotal 7`, `AvsConfiguredSets 0`).
+        - Since v0.4.19 the app loops on camera PROFILE selection: 9–11 filter instances, PROFILE SET ×18–20, 0 ACQUIRE (v0.4.16–18: 3 instances, 9 ACQUIRE).
+        - The Camera settings hive (read-only copy) holds `LastAppFailureDate` from today's v0.4.19 hang.
+        - `[H]` App-side state, not the driver. Next (user OK needed): reset the Camera app data, then re-test v0.4.20.
+      - **CORRECTION 2026-12-01 `[HW]`:**
+        - Resetting the Camera app (user-approved) did not help: same profile loop and in-app error.
+        - The AppX deployment log shows the **Store updated Windows Camera 2020.503.58.0 → 2026.2608.1.0 at 04:23 UTC**, between the v0.4.18 and v0.4.19 tests (plus UI.Xaml 2.6/2.7, VCLibs, .NET Native).
+        - All runs that reached preview used the 2020 app; all failing runs used the 2026 app. The 2020 package is gone from disk.
+        - The v0.4.19/v0.4.20 "no preview" result is the **new app**, not the driver. The CAMIF clamp fix is still untested.
+        - Next (user decision): our own MediaCapture test client, or RE AVS vs the new app's profile flow; optionally pause Store auto-updates.
+      - **OWN TEST CLIENT, 2026-12-01 `[HW]`:** `drivers/camera/tests/MediaCapture-Test.ps1`, run over SSH. WinRT MediaCapture: video only, no camera profile. The AVS camera has no frame-source group, so the client records into memory, which drives the video pin.
+        - **No crash. AVS got furthest yet:**
+          - Core Initialize, sensor open, Configure Sensor.
+          - **0x3C SET opened the v0.4.20 gate** (`AvsConfiguredSets 1`).
+          - Configure VFE: PIX 460.8 MHz, OPERATION_CONFIG, **CAMIF_CONFIG processed (crop-clamp fix confirmed)**, CDS, main scaler 2672×1504→2560×1442, video scaler →854×480, FOV crops, output clamp, **AXI output config**, frame skip, stats enqueues.
+        - **New stop:** `CPreviewConfigurer::ConfigureRolloff failed = 1` ("Rolloff - wrong scale factor 0") → StartVideo failed. Recording: 0 bytes.
+        - Next: RE the rolloff scale factor (`reverse-engineering/reports/VFE_OUTPUT_SIZE_CLAMP.md` §11).
+      - **Rolloff RE, 2026-12-01 `[V]` (asm-checked)** (`VFE_OUTPUT_SIZE_CLAMP.md` §12):
+        - Rolloff updater `FUN_1400dcca0` reads 0x16 +0x2C/+0x30 as max image and **+0x34/+0x38 as the float scale factors** (0 → "wrong scale factor"). `FUN_14008e368` reads **+0x3C/+0x40 as the float sensor crop ratio** (0 = no sensor zoom).
+        - ⇒ The ARM64 0x16 drops W10M's +0x34/+0x38 (ctx fields): W10M's floats (crop/output = 2.0) belong at ARM64 +0x34/+0x38, and W10M's literal 0 at +0x3C/+0x40.
+        - v0.4.19/20 had the floats one slot off: scale 0, plus a spurious 2× sensor zoom.
+        - Proposed v0.4.21: tail `{2672, 1504, 0, 5344, 3008, 2.0f, 2.0f, 0, 0}`.
+      - **v0.4.21 BUILT 2026-12-01** (Release, test-signed, DriverVer 0.4.21.0; `.sys` SHA-256 9F4F8514…3E0D; verifier PASS Debug + Release; **NOT yet tested on the phone**). It corrects the 0x16 tail to the ARM64 layout. The test runs with `MediaCapture-Test.ps1` over SSH.
+      - **v0.4.21 HARDWARE RESULT, 2026-12-01 `[HW]`** (MediaCapture test over SSH; `avs-probe-dump-v0421.log`, `camtrace-live21.etl`):
+        - No crash. **Rolloff passes:** "chromatix has been scaled 2000X2000, offset 0X0"; ROLL_OFF_LEFT_CONFIG processed.
+        - **New stop:** `ConfigureChannelGain failed = 20`, because **sensor cmd 0x1A returned 0x14** (never implemented; out ≤ 0x18). Next: RE cmd 0x1A.
+      - **cmd 0x1A RE, 2026-12-01 `[V]`** (`reverse-engineering/reports/SENSOR_CMD_1A_CHANNEL_GAIN.md`):
+        - Wrapper sensor vt+0xD8 (`FUN_14003af50`): out 0x18, returns the status unchanged (0x14 is fatal).
+        - ConfigureChannelGain → AddDigitalGain `FUN_1400c2630` → settings +0xAE8 reads reply +0x04 as digital gain; values < 1.0 are clamped to 1.0.
+        - **W10M case 0x1A copies handle+0x3D0..+0x3E4: zeros at open; after ConfigResolution, +0x08 = mode+0x8A0 and +0x10 = max coarse integration (frame length − margin). +0x04 is never written (0).**
+        - Proposed v0.4.22: cmd 0x1A → 0x18 zero bytes, status 0.
+      - **v0.4.22 BUILT 2026-12-01** (Release, test-signed, DriverVer 0.4.22.0; `.sys` SHA-256 4568C221…34A5; verifier PASS Debug + Release; **NOT yet tested on the phone**). cmd 0x1A → 0x18 zero bytes.
+      - **v0.4.22 HARDWARE RESULT, 2026-12-01 `[HW]`** (MediaCapture over SSH; `avs-probe-dump-v0422.log`, `camtrace-live22.etl`):
+        - No crash. **Channel gain passes.** The whole image pipeline configures (GIC, demosaic, ABF, DBPC, DBCC, CAC/WB, colour correction, gamma, LTM, chroma, MCE), and **`STATS_BE_HDR_START`** is processed.
+        - **New stop:** a caught divide-by-zero: the "Zoom Ratio" crop is 0 → FOV 0×0 → BG stats.
+        - The zoom comes from settings `+0x1826C` (vt+0xB60); its writer is not found yet. `[H]` It may depend on the 0x16 sensor crop ratio (0). Next: RE the zoom value.
+      - **Zoom RE, 2026-12-01 `[V]`** (`reverse-engineering/reports/SENSOR_CMD_0E_ZOOM.md`):
+        - +0x1826C = CPPZoom = zoom ÷ MaxVFEZoom (only writer: `FUN_14008e368`). The trace shows **MaxVFEZoom = 0**, because GetMaxCropFactor's **inputSize = 0×0**.
+        - inputSize comes from **sensor cmd 0x0E** (In 0x14 / Out 0x38, via settings vt+0x40 → sensor vt+0x100). It was never implemented: 0x14 is returned, the status is ignored, and the record stays zero.
+        - **W10M `FUN_004038a8`** returns the current mode: {0, max coarse, frame length, line length, **out W/H**, float crop/out ×2, vt pix clk, interval ×2, 0, 0}.
+        - Proposed v0.4.23: cmd 0x0E with those values for mode 4 (gated on the 0x3C SET).
+      - **v0.4.23 BUILT 2026-12-01** (Release, test-signed, DriverVer 0.4.23.0; `.sys` SHA-256 4D56D969…766A; verifier PASS Debug + Release; **NOT yet tested on the phone**). cmd 0x0E = W10M current-mode record (gated).
+        - Phone address: 10.242.181.136 IS the phone. Its ED25519 host key matches the stored phone key (SHA256:K0I6Vj…+lE). The hotspot changes subnet but reuses host numbers (PC .40, phone .136). The SSH banner is OpenSSH_for_Windows_8.1, the built-in capability. The earlier timeout/reset was the phone not answering yet.
+      - **v0.4.23 TESTED 2026-12-01 `[HW]`** (install oem204.inf; boot hash matches; unarmed reboot clean, then armed reboot; MediaCapture record test). Evidence in `testing/logs/camtrace-2026-11-30/`: `avs-probe-dump-v0423.log`, `decoded-probe23.txt`, `camtrace-live23.etl`, `decoded-live23.txt`, `mediacapture-test-v0423.log`.
+        - **0x0E fix confirmed:**
+          - 0x0E was served 3× after the 0x3C SET, 0 gated. The last request is {2560, 1440, 2, 0xFFFF0B00, 33333}.
+          - `GetMaxCropFactor` input is 2672×1504 (was 0×0). `MaxVFEZoom` = 104375 (was 0) and `CPPZoom` = 100000 (was 2147483647). FOV crops are sane.
+          - No crash: the last system event is still the 2026-11-30 1001.
+        - **Progress:** OnConfigureVideo completes, all stats engines start, 5 output buffers are queued, then OnStartVideo, ISPIF INTF_START (pix0 on), CPP SET_BANDWIDTH OK, VFE_CMD_ID_START. The VFE clock vote gives 533 MHz approved (`VFE CLK transitioning to state 1`). This is the first run to reach the VFE start.
+        - **New blocker (not the sensor interface):**
+          - `VFE_BW transitioning to state a`, requesting totalBytesPerSec 0x346B5790, fails with 0xC00000BB (STATUS_NOT_SUPPORTED).
+          - Then `Failed to request bandwidth for start precapture` (VFEDriver4.6 vfe_drv_utils.c:3079), VFE start failed, WPB_VIDEO Start failed, and the MediaCapture result is RECORDED-NO-DATA (0 bytes).
+          - `qccamisp8994.arm64.sys` votes clock/BW with `PoFxPowerControl` (imports; strings at 0x32e18/0x32e50). The clock control succeeds but the BW control is rejected. Hypothesis (not verified): the phone's PEP does not implement the VFE BW power-control code.
+        - The non-fatal `result 20` errors (AEC property, video capture resolution, ConfigDIS) are unchanged from v0.4.22 (5 in both traces).
+      - **VFE bandwidth-vote RE, 2026-12-01 `[V]`** (`reverse-engineering/reports/VFE_BANDWIDTH_VOTE_PEP.md`).
+        - ISP: `FUN_1400014d8` maps 879.45 MB/s to set 1 state 10 and calls `PoFxPowerControl` with GUID 9942B45E-…0469 (0x20-byte request) on component 0. The clock vote (set 0) uses the same path, **but its status is discarded**.
+        - ACPI: the phone's live DSDT is byte-identical to the WOA UEFI built-in one (and to W10M PLAT except the SoC-ID placeholders). `\_SB.VFE0` defines 3 components; set 1 state 10 = BUSARB VFE→EBI1 900 MB/s, so the requested state exists.
+        - PEP (WOA ARM64 qcpep8994 1.0.1067.0, the phone's copy): the GUID maps to `POWER_CHANGE_P_STATE_V2`. Its handler only ever writes 0 / 0xC0000001 / 0xC000000D / 0xC000009A, **never 0xC00000BB**. Device registration (`FUN_140050118`) rejects a type-0 device whose PoFx component count differs from the ACPI count.
+        - **Mismatch:** the ARM64 ISP registers **4** components (4th = CFE3EAE8-…38B9, used in the CPP path). The W10M ISP registered **3**, matching the DSDT. Microsoft's PoFxPowerControl doc: STATUS_NOT_SUPPORTED = the PEP does not acknowledge support for this device.
+        - **Conclusion `[H]`, strong:** the PEP never accepted VFE0, so every ISP power control (clock and BW) returns STATUS_NOT_SUPPORTED. Not yet observed directly (the ISP's `[POWER]` log category is DbgPrint-only).
+        - Fix options (none applied; all need approval): (A) add a 4th VFE0 component in ACPI (registry table override or UEFI rebuild; component-3 content unknown); (B) patch the ARM64 ISP to 3 components and drop the component-3 calls; (C) find a matching ISP/ACPI pair (none found). Next: RE the PEP's per-component check and F-state parsing, and whether acpi.sys honours registry overrides here.
+      - **Fix RE, 2026-12-01 `[V]`** (`reverse-engineering/reports/VFE_PEP_FIX_SPEC.md`; spec only, nothing built or deployed).
+        - PEP acceptance needs: device in the ACPI list; ACPI component count == `ComponentCount` (VFE0 type 0, so no exception); for each ACPI component, F-state count (highest FSTATE index + 1) == `PEP_COMPONENT_V2.IdleStateCount` (2 for every ISP component).
+        - The config comes from any `PEP0` method ending in `MD` (here `CPMD` → `CPCC`). Resource-less `FSTATE` packages and whole empty 2-F-state components already exist in this firmware (PCI0, UAR2/UAR8, AUDD).
+        - **Option A (recommended):** add `Package(4){"COMPONENT", 0x3, {"FSTATE",0}, {"FSTATE",1}}` to VFE0. It is an exact 40-byte AML insert at 0x18623, plus NumElements 5→6 and +40 on the PkgLengths of VFE0 (0x17009), CPCC (0x15D3D), `Scope(\_SB_.PEP0)` (0x15D12) and the outer `Scope(\_SB_)` (0x25), then the table length and checksum. The bytes match the existing AUDD component 2 except the index.
+        - Delivery: the phone's acpi.sys (22000) loads a registry DSDT override from `HKLM\SYSTEM\CurrentControlSet\Services\ACPI\Parameters\DSDT\QCOMM_\MSM8994_\<rev ≥ 3>` (`Action`=0; values `00000000`… of `{offset,len,data}` records). It does so only when `SystemStartOptions` contains TESTSIGNING. Undo by deleting the key, or offline.
+        - **Option B (fallback):** patch the ISP to 3 components at 4 instructions and NOP 4 component-3 calls (addresses in the spec). Needs re-signing and replacing a system driver.
+        - Risks once the PEP manages VFE0: component 0 F0 pulses `VDD_FD` off, which may undo our FD power-up (MMU6 crash risk); normal F1 power-down; boot risk from a bad table (mitigated by an `asl /u` diff and offline undo). Still to check: TESTSIGNING in the phone's boot options (phone unreachable during this RE).
+        - Helper scripts: `reverse-engineering/tools/acpi-pep/`.
+      - **ACPI override BUILT 2026-12-01 (PC only; NOT deployed)** (`VFE_PEP_FIX_SPEC.md` §8).
+        - `drivers/camera/tools/gen_acpi_override.py` → `drivers/camera/build/acpi-override/`: `DSDT-vfe0-c3.aml` (184,891 B, SHA-256 A4647C76…98056), a `.reg` with 12 values, `manifest.json`, and the scripts from `drivers/camera/acpi-override/` (Check / Install / Uninstall `.ps1`, README with offline recovery).
+        - acpi.sys applies overrides to a header-only (0x24) copy and its grow path copies `old->Length`, so value `00000000` opens with a size record. The generator models that loop and fails on any overrun.
+        - Verified: `asl.exe /u` diff shows only VFE0 `Package(0x5→0x6)` and the new `COMPONENT 0x3 {FSTATE 0}{FSTATE 1}`; the PEP-config parse shows 4 components; the modelled acpi.sys replay of the values, the re-parsed `.reg` and the PowerShell `Expand-OverrideRecords` all give the patched table; all scripts parse. An `asl.exe` round-trip compile is impossible (the tool rejects its own disassembly of the original too).
+        - Next (needs approval): stage on the phone, run the read-only Check (confirms TESTSIGNING), Install, reboot, Check (expect the PATCHED live DSDT), then the camera test (watch `VFE_BW` and `fd_gdsc`).
+      - **ACPI override DEPLOYED 2026-12-02 `[HW]`** (`VFE_PEP_FIX_SPEC.md` §9).
+        - Preflight: TESTSIGNING present; live DSDT original; volume not encrypted.
+        - Install: read-back verified (12 values → A4647C76…).
+        - After the reboot the **live DSDT is the PATCHED table** (184,891 B). Boot normal, no new crash. `qcISP` (`ACPI\QCOM2432\16`) and the other camera devices are running with problem code 0.
+        - PEP acceptance is not yet observed (needs a camera session).
+        - Next (approval): armed probe reboot + MediaCapture test + trace. Expect `VFE_BW transitioning to state a` without the bandwidth failure; watch for an MMU6/FD fault (FD pulse) and the `fd_gdsc` column.
+        - Undo: `Uninstall-AcpiOverride.ps1` + reboot.
+      - **Armed camera test with the override, 2026-12-02 `[HW]`** (`VFE_PEP_FIX_SPEC.md` §10; evidence in `testing/logs/crash-2026-12-02-acpi-override/`).
+        - **The PEP now accepts VFE0:** the dump's PEP record `\_SB.VFE0` shows comps=4, state=3 (a rejected device would be 4).
+        - MediaCapture reached `StartRecordToStreamAsync`, then **bugcheck 0x1 APC_INDEX_MISMATCH** at syscall exit (`NtDeviceIoControlFile`, svchost / frame server). The phone rebooted normally, with the probe auto-disarmed.
+        - Leaked lock: one owned KMUTEX in a `qcv0` (ISP WDF pool tag) `FxIoQueue` block, `QUEUE_CONTEXT`+8 = **the ISP global command mutex** (`DAT_140072510`, acquire `FUN_1400757a8`, released per command handler). Stale stack: `CKsPin::ClientSetDeviceState` (RUN) → AVS → ISP `FUN_140005ff0`.
+        - FD was powered at every probe call, so this is not the MMU6 fault. 522/523 AVS calls (no close).
+        - `[H]` With the vote passing, VFE start takes a path never hit on W10M (no streaming sensor → start/precapture wait or error), and it skips the mutex release.
+        - Next: RE that path, and/or implement real sensor streaming. The override is left installed (normal boots are fine; only armed sessions reach RUN).
+      - **Mutex-leak RE, 2026-12-02 `[V]`** (`reverse-engineering/reports/ISP_MUTEX_LEAK_APC_MISMATCH.md`).
+        - **Root cause: an ARM64 porting bug in the WOA ISP.** The debug register dump `FUN_140031178` (`"DUALISP VFE%d - 0x%x = 0x%x"`, base…base+0xB90) truncates the 64-bit VFE register pointer (`uxtw`) and reads `0x80000400` → access violation at `qccamisp8994+0x311a8`.
+        - AVS's `__try/__except` (`_C_specific_handler` / `RtlUnwindEx` frames in the stack residue; exception records on the stack) unwinds past the ISP's release of its global command mutex → 0x1 at syscall exit.
+        - It is called by `DAL_vfe_start` (`0x14007b428`, PIX path) right after a successful bandwidth request and right before the VFE start write (`FUN_14002ebb8`, reg +0x3A8 = 1). It is also called by warm-start capture (`0x140081998`). It became reachable only once the bandwidth vote passed.
+        - Checker (`ghidra/scripts/CameraLockPaths.java`): the only AVS entry (`FUN_140005ff0`) is lock-balanced on all normal paths. Worker-thread `OnIspNotification`/WNR paths may return holding the lock (+1); not this crash, `[H]` for later.
+        - Truncated-pointer scan (`tools/acpi-pep/a64trunc.py`): the dump is the only confirmed site (2 false positives).
+        - Proposed fix (not applied; replaces a system driver, so approval needed): patch the ISP file offset 0x30578 `f3 53 be a9` → `c0 03 5f d6` (`ret`), then fix the PE checksum, build a new catalog, test-sign, and install. Expected next blocker: VFE start/SOF timeout without sensor streaming.
+      - **Patched ISP BUILT 2026-12-02 (PC only; NOT deployed)** (`ISP_MUTEX_LEAK_APC_MISMATCH.md` §6). `drivers/camera/build-isp-patch.ps1` → `drivers/camera/build/isp-patch/package/`.
+        - `qccamisp8994.sys` signed SHA-256 FAB7496C…1D5E. Only 6 bytes differ from WOA: the dump entry → `ret`, and the PE checksum (valid before and after signing).
+        - INF unchanged except DriverVer 1.0.1067.1. New catalog: "File is signed in catalog". Test-signed.
+        - Verifier PASS. Phone scripts (Check / Install / Rollback) parse; README covers offline recovery. Modified Qualcomm binary: never redistribute.
+        - Next (approval: replaces a system driver): install, reboot, check that PATCHED is loaded, then the armed camera test.
+      - **Patched ISP DEPLOYED + armed test 2026-12-02 `[HW]`** (`ISP_MUTEX_LEAK_APC_MISMATCH.md` §7; `testing/logs/camtrace-2026-12-02-isp-patch/`).
+        - `oem205.inf` installed; PATCHED loaded (`FAB7496C…`); ACPI override still active.
+        - **No crash.** The bandwidth vote passes. VFE start completes programming (state 3), then `VFE_CMD_ID_START_CAPTURE_ACK_REQUEST` times out after ~2 s (`CameraWaitOnSignal` error 12) → `OnStartVideo` result 12 → 0 bytes recorded.
+        - Clean teardown, including a VFE reset interrupt: the IRQ path works. Mux open/close balanced.
+        - Sensor commands at RUN: `0x02` at VFE start, `0x03` right after the timeout. The probe only returns canned OK.
+        - **Next blocker: real sensor streaming on 0x02/0x03.** RE the W10M handlers (mode programming, stream on/off, CSIPHY/CSID calls).
+        - Rollback: `Rollback-IspPatch.ps1` + reboot; `Uninstall-AcpiOverride.ps1` + reboot.
+      - **Streaming RE, 2026-12-02 `[V]`** (`reverse-engineering/reports/SENSOR_STREAMING_W10M.md`).
+        - W10M dispatcher: 0x02 → `FUN_00403044` (start), 0x03 → `FUN_0040323c` (stop).
+        - **Start = CSI receiver start `FUN_0041ddd4`, then sensor stream-on** (method `g+0x2e778` = `FUN_00409afc` → `FUN_0040dc44`: DCC mode block 0x1C+n, update configs, DCC block 0x16+n, exposure, unpause `0x0100=1`/`0x0138=1`).
+        - **Stop = sensor stream-off** (`FUN_00409c10` → pause `0x0138=0`/`0x0106=0`/`0x0100=0`), **1 ms, then CSI stop `FUN_0041ed44`**.
+        - **The CSIPHY/CSID are programmed by the sensor driver itself, by direct MMIO** (no CSI code in the ISP or platform). The configuration is built in `ConfigResolution` (`FUN_00403a10`, 0x3C SET): lane count, channel records, PHY mode.
+        - Our device CAMS/QCOM2434 owns `0xFDA08000` and `0xFDA0AC00` (CSID0/CSIPHY0 `[H]`) and IRQ 0x53.
+        - Have: the sensor sequence (v0.3.0, streaming verified on the device). **Missing: CSIPHY/CSID programming** (next RE: register-level decode of `FUN_0041ddd4` and helpers), CAMS MMIO mapping, and 0x3C/0x02/0x03 wiring.
+      - **CSI register-level RE, 2026-12-02 `[V]`** (`reverse-engineering/reports/CSI_RECEIVER_REGISTER_SPEC.md`; agrees with `REAR_SENSOR_CSI_PROGRAMMING.md` and closes its gaps).
+        - Bases from W10M PrepareHardware (`FUN_0083d220`): 1st MEM = **CSID 0xFDA08000**, 2nd = **CSIPHY 0xFDA0AC00**.
+        - Start: CSID reset (`+0x0C` FFFFFFFF/1); `+0x04 = 0x43203`; `+0x08 = 0x1000F`; `+0x10` VC LUT; `+0x20…` CID cfg (CID0 DT 0x2B cfg 0x21).
+        - Then CSIPHY reset (`+0x140` 1/0); `+0x28 = 0`; `+0x68/A8/E8/128 = 04/28/18/08`; 5 lane groups {0, 3F, settle 21, FF, 22}; `+0x144 = 0x3F`; `+0x1EC = 1`; 0x17 at `+0x1C/5C/9C/DC/11C`.
+        - Then the sensor stream-on, then CSID `+0x60 = FFFFFFFF`, CSIPHY `+0x164 = 1` (assembly-verified).
+        - Stop: sensor off, 1 ms, CSIPHY `+0x140` 1/0, `+0x144 = 0`.
+        - ARM64 AVS sends no 0x4F/0x50/0x51/0x52, so the defaults apply.
+        - Open `[H]`: VC of the embedded channels (pixel path unaffected); PHY-timer 200 MHz (settle 21).
+        - Next: implement (map CAMS MEM; wire 0x02/0x03), build, then install/test with approval.
+      - **v0.5.0 BUILT 2026-12-02** (Release, test-signed, DriverVer 0.5.0.0; `.sys` SHA-256 FA41208D…1694; verifier PASS Debug + Release; installed and tested the same day, see below). `CSI_RECEIVER_REGISTER_SPEC.md` §8.
+        - New `csi.c`: CAMS MEM[0]=CSID, MEM[1]=CSIPHY mapped; W10M start/post-start/stop sequences, one write helper, values compile-time-checked.
+        - AVS 0x00: session power (PS0, CCI open/init, GPIOs 0..9, identity check).
+        - AVS 0x02 (gated): IDLE → CSI start → mode → unpause → clears → frame-counter samples.
+        - AVS 0x03, close, D0Exit and release: pause → 1 ms → CSI stop; GPIOs low, CCI close.
+        - Only CID 0 routed. No exposure/frame-length updates (mode defaults, as v0.3.0).
+        - Telemetry: `Csi*`/`Session*` in Detection. Resolved: W10M CSIPHY reset arg = combo flag (1/0 in default mode).
+        - Side effect: the flash LED is lit during the AVS session (held GPIO set, v0.4.2 [HW]).
+        - Next (approval: first CSI register writes): install, armed test; look for an SOF / capture ACK, CSID counters moving, frame counter advancing.
+      - **v0.5.0 TESTED 2026-12-02 `[HW]`: the CSI receiver works; frames reach the VFE; 0 bytes recorded.** (`oem206.inf`, armed boot 20261201160035, `tests/MediaCapture-Test.ps1` 2560×1440 → `RECORDED-NO-DATA`, no crash; evidence `testing/logs/camtrace-2026-12-02-v050/`; `CSI_RECEIVER_REGISTER_SPEC.md` §9.)
+        - Session power stage 5 (identity 0xEACA, 10 GPIOs). Cmd 0x02 ran: 237 sensor bursts, no failure, `0x0100` 0 → 1, 68 CSI writes. All 8 readback registers equal the written values (settle 0x15).
+        - CSID status words `+0x68…+0x98`: all 0 at start, 8 non-zero at stop. CSIPHY `+0x1A4` 0 → 1. Their meanings are not verified.
+        - **VFE: 266 SOFs at 53.2 ms** (mode interval 53.691 ms). Composite stats arrive every frame. VFE Output1 writes NV12 2560×1440 buffers. `START_CAPTURE_ACK` succeeds.
+        - Sensor frame counter 1, 2, 3, then 0xC at stop. `[H]` This is about 268 frames on an 8-bit counter.
+        - **Blocker 1, CPP:** every frame fails `PROCESS_FRAME` with "microStreamID 1 Next State Buffer current size is not matching with the previous one 2560 0 1440 0". The buffer is rolled back (265×), so nothing reaches the WPB_VIDEO pin.
+        - **Blocker 2, AEC:** `AEC_process FAILED result 1` on every frame. At init, `CAECProperty.cpp:353` returns 20 three times.
+        - Before streaming: "Error sending video capture resolution" = sensor cmd 0x4B → our 0x14, logged only. `[H]` It may be the source of the CPP's 0×0 "previous" size.
+        - Next RE (approval): (1) the CPP Next-State-Buffer check in `qccamisp8994.arm64.sys`; (2) W10M cmd 0x4B; (3) `CAECProperty.cpp:353` and the AEC_process failure.
+      - **RE of the v0.5.0 blockers, 2026-12-02 `[V]`** (`reverse-engineering/reports/CPP_TEMPORAL_BF_AEC_SENSORINFO.md`):
+        - **CPP:** the check runs only with **temporal BF** (descriptor +0x768, from AVS internal cmd 0x13A). The ARM64 AVS enables it because the CPP reports temporal support; W10M's AVS has no temporal-denoise code at all.
+        - The ISP sends `SET_NEXT_STATE_BUFFERS` (2 output buffers as state) only on a CPP output-buffer enqueue while a pending flag is set. The flag is set by the stream-start `SET_BANDWIDTH` or a CPP flush.
+        - AVS enqueued all 5 buffers *before* start → the first frame fails → no buffer comes back → **deadlock** `[HW]` timeline. Not a sensor-driver issue.
+        - The flags survive session reset, so `[H]` **a 2nd recording in the same boot should pass**. Permanent fix candidates (ISP, approval): report no temporal support (W10M behaviour), or pre-set the flags.
+        - **AEC:** `SetSensorInformationForPreview` fails at sensor **cmd 0x12** (our 0x14 = the "LINE 353 RETURN 20"), so AEC parameter type 0x26 (the only op-mode setter) is never sent → op_mode 0 → `AEC_process` returns 1 every frame.
+        - W10M cmd 0x12 = fixed 0x24 B `{1, 0, 0.0f, 0.0f, 0.0f, 0, 0, 0, 0}`. W10M cmd 0x15 +0x0C = vt_pix_clk 460,687,500 and +0x10 = op_pix_clk 460,800,000; ours are 0.
+        - **Cmd 0x4B:** ARM64-only (W10M AVS never sends it), only logged, data goes only to the sensor. It cannot cause the CPP 0×0; keep 0x14.
+        - **Proposed next:** v0.5.1 = cmd 0x12 + cmd 0x15 pixel clocks (sensor driver only). Test with **two recordings in one boot** (the 2nd checks the CPP theory).
+      - **v0.5.1 BUILT 2026-12-02** (Debug + Release, test-signed, DriverVer 12/02/2026 0.5.1.0; Release `.sys` SHA-256 C2B358CB…77D8, Debug 5D8DD26C…56D0; MSBuild 0 warnings; Inf2Cat + verifier PASS both). Installed and tested the same day, see below. `CPP_TEMPORAL_BF_AEC_SENSORINFO.md` §4.
+        - Cmd 0x12: W10M open-state block, exactly 0x24 B `{1, 0, 0.0f, 0.0f, 0.0f, 0, 0, 0, 0}`, ungated, canned.
+        - Cmd 0x15: `+0x0C` = vt_pix_clk 460,687,500 and `+0x10` = op_pix_clk 460,800,000, after the existing 0x3C-SET gate. `+0x00/+0x04` unchanged.
+        - Verifier rules for both; the decoder prints the cmd 0x12/0x15/0x16 counts.
+        - Next (approval): install, then two `MediaCapture-Test.ps1` recordings in one boot. Recording 1: is "CAECProperty.cpp LINE: 353" gone, and does `AEC_process` still fail? Recording 2: does the CPP pass (the deadlock prediction)?
+      - **v0.5.1 TESTED 2026-12-02 `[HW]`: REGRESSION. Camera core initialisation now fails; nothing streams.** (`oem207.inf`, armed boot 20261201201035, two recordings → both `RECORDED-NO-DATA`, no crash; evidence `testing/logs/camtrace-2026-12-02-v051/`; `CPP_TEMPORAL_BF_AEC_SENSORINFO.md` §5.)
+        - "LINE: 353" is gone (cmd 0x12 answered). But during `OnInitialize` the AEC rejects the sensor info: "AEC_set_parameters: Sensor Config input is wrong" (`aec_set.c(1834)`), then "[CAECBracketing] Incorrect sensor information provided" → `m_ELFS.Config()` 14 → `OnInitialize() failed`.
+        - Cause `[HW]`: this happens before the session's 0x3C SET, so all cmd 0x15 (22) and 0x16 (94) replies were the open-state zeros. In v0.5.0 the same init-time call stopped at cmd 0x12 before reaching the AEC and was tolerated. The two later calls (after "Configure Sensor") ran with served 0x15/0x16.
+        - No `OnConfigureVideo`, no 0x3C SET, no cmd 0x02, no SOF. **The CPP 2nd-recording prediction is untested.** Recording 2 is identical.
+        - Next (approval): RE the `aec_set.c(1834)` sensor-config validation and `CAECBracketing.cpp(200)`. Candidate v0.5.2 `[H]`: cmd 0x12 gated on the 0x3C-SET configured state (0x14 before, as v0.5.0; W10M block after). The phone runs v0.5.1 until then.
+      - **RE of the AEC check, 2026-12-02 `[V]`** (`reverse-engineering/reports/AEC_SENSOR_CONFIG_CHECK.md`):
+        - `aec_set.c(1834)`: `AEC_set_parameters` 0x26 rejects zero PClk / PClks-per-line / output W/H. It stores op_mode and all fields first and returns 0 either way; the caller ignores it. **Not fatal.** W10M is the same.
+        - **Fatal: `CAECBracketing::Config`** needs a non-zero **sensor cmd 0x0E** reply (`+0x20` vt pixel clock, `+0x0C` line length; ratio = line time) and chromatix ISO100Gain > 0 (ours 2.0f). Our 0x0E is gated until the 0x3C SET, so it was zero at init → 0xE → `OnInitialize` failed.
+        - v0.5.0 survived because `CAECElfs::Config` tolerates 0x14 from `SetSensorInformationForPreview` and then **skips CAECProperty, CAECStats and bracketing Config**. That is probably part of the v0.5.0 AEC failure `[H]`.
+        - W10M ran the same code in the same order (in `qccamcore8994.arm.sys`). Its settings getters read the same sensor commands live. **W10M's cmd 0x0E was valid from open**: cmd 0x00 (`CCameraSensorDriver_SMIApp_PowerOn`) runs the library init (`FUN_00408f64`) that fills the mode table read by 0x0E (`FUN_004038a8`). W10M's 0x15/0x16 were zero too, so W10M also hit the non-fatal 0x26 rejection at init. The v0.4.23 gate on 0x0E was an unverified assumption.
+        - The gate-0x12 candidate is rejected (it skips those AEC config steps for good). **Proposed v0.5.2:** serve cmd 0x0E from open (W10M parity); 0x12, the 0x15 clocks and the 0x15/0x16 gate are unchanged. Then install and test with two recordings in one boot (approval).
+      - **v0.5.2 BUILT 2026-12-02** (Debug + Release, test-signed, DriverVer 12/02/2026 0.5.2.0; Release `.sys` SHA-256 BA8D01E8…4B88, Debug 040D999A…1080; MSBuild 0 warnings; Inf2Cat + verifier PASS both). Installed and tested the same day, see below. `AEC_SENSOR_CONFIG_CHECK.md` §6.
+        - Cmd 0x0E: the mode-4 record `{0, 0, 4106, 6024, 2672, 1504, 2.0f, 2.0f, 460687500, 53691, 53691, 0, 0, 0}` is served **from open**; the 0x3C-SET gate is removed (W10M parity). Sizes and status codes unchanged.
+        - Counters renamed to telemetry: `AvsFutureResBeforeSet` / `AvsFutureResAfterSet`. Verifier rejects any gate before the copy (negative-tested). cmd 0x12, 0x15 and 0x16 unchanged.
+      - **v0.5.2 TESTED 2026-12-02 `[HW]`: AEC FIXED, CAMERA STREAMS; CPP STILL BLOCKS ALL FRAMES.** (`oem208.inf`, armed boot 20261201205522, two recordings → both `RECORDED-NO-DATA` (0 bytes), no crash; evidence `testing/logs/camtrace-2026-12-02-v052/`; `AEC_SENSOR_CONFIG_CHECK.md` §7, `CPP_TEMPORAL_BF_AEC_SENSORINFO.md` §6.)
+        - Init passes in both recordings (`InitializeAsync OK`, recording starts). The bracketing error and the `OnInitialize` failure are gone. One non-fatal "Sensor Config input is wrong" at init, as predicted.
+        - cmd 0x0E: 2 calls before and 5 after the 0x3C SET per recording, all served. One 0x3C SET per recording; cmd 0x15 served 3160× (23 gated); cmd 0x02 runs; CSID status words change; 266/267 SOFs.
+        - AEC: **0 "AEC_process FAILED"** (v0.5.0: 266), no AEC errors; "AEC not converge" shows the core runs.
+        - **Only blocker: CPP** "Next State Buffer … 2560 0 1440 0" on every frame (264× / 266×). **The 2nd-recording prediction is refuted:** recording 2 also never sends `SET_NEXT_STATE_BUFFERS`. Remaining non-fatal errors: cmd 0x4B result 20, `ConfigDIS` result 20 (both also in v0.5.0).
+        - The phone keeps v0.5.2 (better than v0.5.0 and v0.5.1). Next (approval): RE the CPP permanent fix. Candidate 1 = CPP reports no temporal support (W10M behaviour; ISP `FUN_14001b7a0`, byte 1 and the AVS bypass path to check). Candidate 3 = AVS property `0x85000030/31/32`.
+      - **RE of the CPP TNR fix, 2026-12-02 `[V]`** (`reverse-engineering/reports/CPP_TNR_FIX_OPTIONS.md`; full AVS decompile `reverse-engineering/analysis/decompiled/qccamavs8994.arm64.sys.c`):
+        - CPP HW version **0x50000000** `[HW]` → capability reply byte 0 = 1, byte 1 = 1. AVS has two readers (TemporalDenoise `FUN_1400a4928`, CPP wavelet denoise `FUN_14009c700`); **both use byte 0**, none uses byte 1. So an ISP byte-0 patch turns off TNR *and* CPP wavelet denoise.
+        - TNR enables are hard-coded on at engine init (`FUN_1400a6458`); no tuning or registry switch for TNR alone. Bypass rule (`FUN_1400a4998`): byte 0 = 0, or property `0x8500003x` = 1, or profile override with settings `+0x6c08` = 0. Bypassed channels keep enable 0; the 0x13A then goes out as 0xB0 bytes, which the ISP ignores.
+        - Properties `0x85000030/31/32` = **CPPByPassOverridePreview/Capture/Snapshot**, set when the registry value **`EnableCppByPass`** = 1 (`HKLM\Software\Qualcomm\Camera`, fallback `HKLM\System\CurrentControlSet\Control\Qualcomm\Camera`; read in the `CCaptureFilter` constructor, i.e. each camera open). It switches the video stream to full CPP bypass (VFE writes the output buffers). No binary change needed.
+        - Options: **A** registry `EnableCppByPass` = 1 (test first: do frames reach the app?); **B** AVS patch `0x1400a4988` `strb w8`→`strb wzr` (TNR only, W10M parity; needs an AVS test package); C ISP patch `0x14001b83c` (TNR + wavelet denoise off; existing ISP tooling). Recording-2 question still open `[H]`, moot once TNR is off.
+        - Next (approval): set `EnableCppByPass` = 1 on the phone and run the two-recording test.
+      - **CPP BYPASS TESTED 2026-12-02 `[HW]`: FIRST REAL IMAGE FROM THE REAR CAMERA.** (Sensor driver v0.5.2 unchanged; `HKLM\Software\Qualcomm\Camera\EnableCppByPass` = 1; armed boot 20261201213949; two recordings → both `RECORDED-DATA` (5,220,791 / 1,378,841 bytes), no crash; evidence `testing/logs/camtrace-2026-12-02-cppbypass/`; `CPP_TNR_FIX_OPTIONS.md` §8.)
+        - The saved MP4 (recording 2) holds a real, strongly out-of-focus scene with natural light falloff and colour; white balance settles in the first seconds. Frames: `cppbypass-rec2-frame-*.jpg`.
+        - "isCPPByPass = 1"; no CPP `PROCESS_FRAME`, 0 next-state errors. 197/203 SOFs; VFE output path 0 completes each frame; AEC exposure adapts (28630 → 25870); one 0x3C SET per recording; only the 6 known init errors.
+        - Not FUNCTIONAL yet: **no focus** (no AF/actuator; "PopulateFocusInfo() failed"), the MP4 averages **~5 fps** against ~18.6 fps from the sensor (cause not analysed), and bypass mode has no CPP denoise/ASF.
+        - Test client: `MediaCapture-Test.ps1 -SavePath <file.mp4>` keeps the recording; `drivers/camera/tools/Extract-Mp4Frames.ps1` pulls JPEG frames on the PC (no ffmpeg). `EnableCppByPass` = 1 is still set on the phone.
+        - Next candidates (approval): AVS TNR-only patch (option B) to restore the CPP path; frame-rate analysis; focus/actuator RE.
+      - **AVS TNR PATCH (OPTION B) BUILT 2026-12-02** (test-signed; not installed, no phone evidence; `CPP_TNR_FIX_OPTIONS.md` §9.)
+        - What it changes: one instruction in `qccamavs8994.sys` (`FUN_1400a4928`, file `0xA3D88`): `strb w8,[x19]` → `strb wzr,[x19]`. AVS then always sees "no HW TNR"; CPP wavelet denoise is untouched (W10M parity).
+        - Build: `drivers/camera/build-avs-patch.ps1` → `drivers/camera/build/avs-patch/package/`. INF DriverVer 12/01/2026, 1.0.0.1, plus one added `Reboot` line. Inf2Cat clean; `tests/verify_avs_patch.py` PASS, and its negative tests fail as expected.
+        - Hashes: signed `.sys` `076511AB…6F3F`, unsigned `692BD0F8…546D`.
+        - The WOA ARM64 original's header PE checksum is stale (0x00245D91 vs a computed 0x0023699F); the patched file carries a correct one.
+        - Phone scripts: `drivers/camera/avs-patch/` (Check / Install / Rollback; recovery in README).
+        - Next (approval): install, remove `EnableCppByPass`, arm, reboot, two-recording test.
+      - **AVS TNR PATCH TESTED 2026-12-02 `[HW]`: CPP PATH WORKS, SHARP REAL IMAGE.** (`oem209.inf` installed; `EnableCppByPass` removed; sensor v0.5.2; armed boot 20261201221609; evidence `testing/logs/camtrace-2026-12-02-avspatch/`; `CPP_TNR_FIX_OPTIONS.md` §10.)
+        - The CPP processes every frame: 189 / 195 `PROCESS_FRAME`, each with frame done; temporal BF 0, spatial BF 1, ASF 1 (W10M configuration). **0 next-state errors**, and only the 6 known init errors.
+        - Recording 2's MP4 (3,386,919 bytes) shows a sharp desk scene with readable keyboard legends; white balance settles within a few seconds. Frames: `avspatch-rec2-frame-*.jpg`.
+        - Recording 1 is only 137,010 bytes; its AEC sat at the longest exposure throughout, so it was probably a dark scene `[H]`.
+        - Install script fix: the device enumerates as `DISPLAY\QCOM_AVSTREAM_8994\3&24FD9F5C&0&UID32768`, so the scripts now select it by service plus hardware ID. The first run stopped before changing anything.
+        - Not FUNCTIONAL yet: no AF; the MP4 averages ~3.5 fps although the CPP finishes ~18.6 fps (loss after the CPP, not analysed); preview and photo not tested.
+        - Next candidates (approval): frame-delivery / frame-rate analysis (AVS → pin → MediaCapture); focus/actuator RE; preview and photo paths.
+      - **FRAME DELIVERY + CAMERA APP ANALYSIS 2026-12-02** (`reverse-engineering/reports/FRAME_DELIVERY_AND_CAMERA_APP.md`):
+        - **The driver delivers ~18 fps** `[V]+[HW]`: AVS's `SendOutFrame` counter logs "Pin [WPB_VIDEO] fps: 18." (bypass run: 17), and 8 empty KS frames were still queued at stop, so there is no starvation.
+        - The MP4 keeps sensor timestamps: 5 frames at 54 ms, then gaps of 5–8 frames. The loss is in user mode: Frame Server, MediaCapture record sink, 2560×1440 → 720p scaling, or the H.264 encoder `[H]`. Next: record at 1280×720 and measure CPU (approval).
+        - **Windows Camera app 2026.2608.1.0 still never streams** `[HW]` (`testing/logs/camtrace-2026-12-02-cameraapp/`): 9 filter instances in 25 s, 0 ACQUIRE, no crash.
+        - Its first 105 property calls and results match the 2020 app that reached preview, including FOCUSMODE → `STATUS_NOT_SUPPORTED`. The new app then stops and reopens the device.
+        - **`MediaFrameSourceGroup.FindAllAsync()` returns 0 groups**, although the camera interface matches the frame-source selector, and `MediaCapture.FrameSources` is empty `[HW]`. The new app probably needs frame sources `[H]`. Next: Media Foundation / Frame Server trace of the group creation (read-only).
+        - **Cause of the missing group** (report §3):
+          - `MFCreateSensorGroup` on the back camera returns `MF_E_NOT_AVAILABLE` `[HW]` (`drivers/camera/tests/sensorgroup-probe/`). The interface has no sensor-group property set (`{38493990-A3E4-4174-9FB6-DD32138AA02A}`), and `FrameServer\SensorGroups` is empty `[HW]`.
+          - `MFCreateDeviceSource` is healthy: 3 Color streams (preview / image / video capture).
+          - FrameServerMonitor (trigger-start service, LocalSystem) is the only publisher. Its rescan covers every KSCATEGORY_VIDEO_CAMERA and KSCATEGORY_SENSOR_CAMERA interface `[V]`. Per-interface errors go only to WPP.
+          - **Confirmed by trace** (FrameServerMonitor started under WPP, 2026-12-02) `[HW]`: the rescan reaches the back camera, but `MFCreateSensorGroupById` fails with 0x80070002. 2 ms earlier, MFSensorGroup's INF profile parser logs that `RegOpenKeyExW` failed for `KSCAMERAPROFILE_HighQualityPhoto,0`.
+          - **Cause** `[V]+[HW]`: `OEMCameraProfiles` lists names like `KSCAMERAPROFILE_HighQualityPhoto,0`, but the Qualcomm INF created the profile subkeys with padded names (`KSCAMERAPROFILE_HighQualityPhoto      , 0`). One profile that cannot be opened aborts the whole group.
+          - Tools: `reverse-engineering/tools/make_fsm_tmf.py` (rebuilt FrameServerMonitor TMF) and `mfsensorgroup-profileparser.tmf`. Logs: `testing/logs/mftrace-2026-12-02/`.
+          - Fix script `drivers/camera/tests/Fix-CameraProfileKeys.ps1`: the phone dry run lists 8 back-camera and 6 front-camera key copies. Nothing written yet.
+          - **Key fix applied (2026-12-02, user approved) and verified** `[HW]`: after `Fix-CameraProfileKeys.ps1 -Apply` and a FrameServerMonitor restart, the trace has no publish error. `MFCreateSensorGroup` returns S_OK, and `MediaFrameSourceGroup.FindAllAsync` returns 1 group ("QC Back Camera", 3 sources: VideoPreview, Photo, VideoRecord). Logs: `testing/logs/mftrace-2026-12-02/*after-keyfix.txt`, `mftrace-fsm2*`.
+          - **Permanent fix built, not installed:** AVS package 1.0.0.2 (`build-avs-patch.ps1` PASS). It contains:
+            - INF profile key names without padding (14 keys, 127 lines). The build checks them against `OEMCameraProfiles`, and `verify_avs_patch.py` allows only these renames, the Reboot line and DriverVer.
+            - The same signed `.sys` as 1.0.0.1, and a new catalog.
+            - `Install-AvsPatch.ps1`, which now upgrades over 1.0.0.1 and keeps the original `rollback.json`.
+          - **1.0.0.2 installed (2026-12-02, user approved)** `[HW]`:
+            - The registry copies were removed first. The INF install then wrote all 14 exact-name keys, with values identical to the padded keys.
+            - After the reboot, `oem210.inf` 1.0.0.2 is active, with the same patched `.sys`, and the rollback record still points to the original WOA INF.
+            - The first reboot was unarmed (`AvsProbeArmed` = 0), so the camera interface was not enabled. `MFCreateSensorGroup` returned 0xC00D3EA2 (interface disabled), and FindAllAsync found 0 groups.
+            - **Armed boot (user approved): the group is there** `[HW]`. `MFCreateSensorGroup` S_OK; FindAllAsync returns 1 group, "QC Back Camera", with 3 sources; `FromIdAsync` OK. Logs: `testing/logs/mftrace-2026-12-02/*armed-boot*.txt`.
+          - The frame-source group fix is installed and verified across a reboot. The Store Camera app still needs Windows 11 22H2 APIs (below).
+          - **MediaFrameReader works** `[HW]` (`MediaCapture-Test.ps1`, same armed boot, user approved):
+            - 3 frame sources; preview reader at 2560×1440 NV12; 71 frames in 10 s (median gap 53.7 ms ≈ 18.6 fps).
+            - A saved frame shows a sharp, correctly coloured image (`testing/logs/mftrace-2026-12-02/framereader-frame30.jpg`).
+            - AVS: `WPB_PREVIEW` STOP → ACQUIRE → PAUSE → RUN, "fps: 18", clean stop. This is the first preview-pin stream.
+        - **Camera app 2026.2608.1.0 now shows `0xA00F429F<WindowShowFailed> (0x8007007F)`** `[HW]` (report §4).
+          - The driver sees the same 9 filter opens with no pin start.
+          - Cause `[HW]+[V]`: the app's `MepInterop.Winrt.dll` imports `MFSensorGroup.dll!MFCreateCameraControlMonitor`. That function exists only from Windows 11 22H2 (SDK guard `NTDDI_WIN10_NI`) and is missing on the phone's build 22000. Found with `drivers/camera/tests/Check-AppImports.ps1` (read-only).
+          - So this app version cannot run on build 22000. Next (approval): test MediaFrameReader with our own client; alternatives are an older Camera app or a newer OS.
+          - **Older Camera app for build 22000** (2026-12-02; downloads user approved; report §4):
+            - Microsoft's Store CDN still serves older bundles. `drivers/camera/tools/fe3_store_packages.py` downloads one (SHA-1 checked), and `appx_imports.py` + `tests/Check-ImportList.ps1` check its imports against the phone.
+            - 2025.2505.2.0 and 2025.2501.1.0 (ARM64 and ARM32) import the same 22H2-only function: their Store label "tested up to 22000" is wrong `[HW]`.
+            - **2021.105.10.0 (ARM32) resolves all 493 imports on 22000** `[HW]`. Its ARM32 dependencies are installed.
+            - `drivers/camera/tests/Set-LegacyCameraApp.ps1`: dry run passed on the phone. It does nothing on 22H2+.
+            - **INSTALLED 2026-12-02 (user approved) `[HW]`:** 2021.105.10.0 (arm) replaced 2026.2608.1.0; Store auto-update policy `AutoDownload` = 2 (log `testing/logs/cameraapp-2505/legacy-app-apply.txt`).
+            - **FIRST CAMERA-APP PREVIEW `[HW]`** (sensor v0.5.2, AVS 1.0.0.2 + TNR patch): live rear-camera preview. Faults: image upside down, flash LED on while the camera is open, red/blue swapped. The MF-provider trace hit its 400 MB cap and could not be pulled; use only the AVS/ISP WPP providers next time.
+            - **Root causes `[V]`** (`reverse-engineering/reports/CAMERA_ORIENTATION.md`): W10M writes SMIA++ 0x0101 = 3 (FlipMirror = 1 → FUN_00408528/FUN_00407554/FUN_00411064), and we never wrote it. Our cmd 0x14 format ignored the W10M Bayer table (FUN_00406b20). The session power-up held platform GPIO indices 6/7 high, and those are the W10M flash drivers' pins (qccamflash8994 FUN_0040e6e8, qccamflashtertiary8994 FUN_0040dae8; index 6 = torch).
+            - **v0.5.3 BUILT 2026-12-02** (Debug + Release, test-signed, DriverVer 12/02/2026 0.5.3.0; Release `.sys` SHA-256 E92E4F5C…B6EF, Debug 5FD18B1C…BCC1; MSBuild 0 errors; Inf2Cat + verifier PASS both). It writes 0x0101 at session start, uses the W10M Bayer table, and skips GPIO 6/7 in sessions (`Parameters\SessionGpioMask`, default 0x33F; `Parameters\FlipMirror`, default 1). **Installed** (signed rebuild; the first unsigned rebuild was refused by pnputil).
+            - **v0.5.3 TESTED 2026-12-02 `[HW]`** (`oem211.inf`, armed boot 06:37 phone time, clean; logs `testing/logs/camtrace-2026-12-02-v053/`): `SessionGpioCount` = 8 with `SessionPowerStage` = 5, so the sensor does not need GPIO 6/7. `SessionOrientationReadback` = 3. MediaFrameReader frames show **correct colours** (taskbar Start icon blue, Explorer yellow) and no mirroring. **Camera app (user, same boot): preview upright, flash off `[HW]`. All three faults (upside down, flash on, red/blue swapped) are FIXED.** Next 1:1 step (approval): `SessionGpioMask` = 0 (no session GPIOs, like the W10M sensor) on an armed boot.
+            - **Sensor-mode RE done 2026-12-02 `[V]`** (`reverse-engineering/reports/SENSOR_MODE_SELECTION.md`; decompiles in `reports/ghidra/targeted/qccamrearsensor_primarySMIApp8994.arm.sys/modes/`; model `reverse-engineering/dcc/dcc_mode_descriptors.py`). W10M builds a descriptor per DCC mode (FUN_00411f7c), publishes modes by format and derated pixel rate (FUN_00406b20), and picks one per request (FindSensorMode FUN_004049a4). Model result: 4:3 photo → DCC 3 4992×3744 RAW10, 16:9 photo → DCC 2 5344×3008 RAW10, preview → binned DPCM DCC 11/12, 1080p30 HQ → DCC 13 crop, 1080p60 → DCC 10. Our fixed DCC 4 is HS-still only in W10M. The DCC never writes frame length 0x0340; W10M computes it from the sensor limits. Ours stays 4106, so DCC 4 runs at 18.63 fps (4 VT lanes), matching the measured 53.7 ms/frame `[HW]`. Open: sensor limits 0x1138–0x114B/0x1700–0x1709, DPCM flag, 4K path. Next (approval): v0.5.4a read-only static-info dump at boot detection; then v0.5.4b W10M mode switch + 0x0340.
+            - No driver or INF change for 22000: the drivers target `Windows10` (KMDF 1.15 sensor), the INFs use plain `NTARM64` and the catalogs `10_GE_ARM64`.
+    - **CSI clock-mux RE, 2026-12-01: likely root cause found `[V]` mechanism, `[H]` causation** (`reverse-engineering/reports/CSI_CLOCK_MUX_CONFIG.md`).
+      - Platform command **0x232027 is `IOCTL_KMD_CAMERA_PLATFORM_CSI_CLK_MUX_CONFIG`** (named by the W10M sensor's own log string). It is not a rail/MCLK power enable as earlier docs said. 0x23202B releases it.
+      - The platform writes 5 select + 5 enable registers in CAMSS top **0xFDA00020–0xFDA00047** (CAMP memory resource 2, `CAMSS_BASE`). Both the ARM32 and ARM64 writers were decompiled; the bit layout is identical.
+      - On W10M the rear sensor's **open (cmd 0x00)** sends 0x232027 `{csid 0, mask 0}` right after DeviceActivate, before the ISPIF reset, and close sends 0x23202B. Result: all selects = CSID0, all enables = 1 (+0x24=0xF, +0x2C=0x3F, +0x34/+0x3C/+0x44=0x3).
+      - On WOA nothing sends it at open. Our detection power-up (enable 0–3, then always disable 3..0 since v0.4.3) leaves **every enable bit = 0** during the Camera app's reset. The v0.4.2 hold-power run had enables on, but routed slots to CSID1, whose clocks were off in every build before v0.4.9.
+      - `ConfigureCsiClockMuxes` (core vtable +0xE4 → `FUN_004297a4`) only re-sends it after the reset as sensor cmd 0x70 with a VFE interface mask (ignored by the ARM64 platform).
+      - **Next (needs approval):** v0.4.11 issues 0x23201B + 0x232027 `{0,0}` at AVS sensor open (and 0x23202B + 0x23201F at close), exactly like the W10M sensor, plus read-only sampling of the ten mux registers.
+    - **v0.4.10 ISPIF write-landing test, 2026-12-01: writes LAND, XPU/VMIDMT write-blocking REFUTED** `[HW]` (`testing/logs/camtrace-2026-11-30/avs-probe-dump-v0410.log`). This was the second user-approved MMIO write.
+      - Build: Release ARM64, test-signed, DriverVer 11/30/2026 0.4.10.0. Allowlist, Inf2Cat and verifier PASS. The v0.4.9 CSI1 enable was removed (its restore path stays as a no-op guard).
+      - Test: at the first GETFNTABLE (boot, ISP idle, behind the ISPIF AHB clock gate), read ISPIF +0x208 (VFE0 IRQ mask), write it with only bit 27 flipped, read back, write the original, read back.
+      - Result: Orig **0x08000000** → Written 0x00000000 → **ReadBack 0x00000000** → Restored **0x08000000**. Both writes took effect, so HLOS writes to the ISPIF page (0xFDA0A000, which also holds the reset-command words +0x8/+0xC) are not dropped. **The XPU2/VMIDMT write-blocking hypothesis is refuted.**
+      - Install over SSH: hashes verified on the phone. The SSH session dropped during the installer's rebind (connection reset), but the phone did **not** reboot (boot time unchanged, no event 41/1001, no new dump) and all 3 nodes came up running v0.4.10 (System32 hash matches). Unarmed reboot clean, armed reboot clean (event 1074 only).
+      - Side note: `IspifSamples` was flushed empty on this boot-only run (count 1, no Camera-app window). It doesn't affect the write test (`IspifWTestDone` = 1 only after the clock gate passes).
+      - **Status:** the ISPIF accepts writes, all 29 camera clocks/GDSCs can be on, and the ISP's reset code matches W10M, yet reset-done (status0 bit 27) never latches. Remaining unexamined lead from the RE: the ARM32 stack calls `Sensor::CService::ConfigureCsiClockMuxes()` (sensor vtable +0xE4), which the ARM64 AVS never calls. It runs after VFE init on W10M, so its link to the first reset is `[H]`, but the CSI clock-mux state is the one CAMSS routing register set never read on WOA.
+    - **v0.4.9 CSI1 clock test, 2026-12-01: CSI1 REFUTED** `[HW]` (`avs-probe-dump-v049.log`, `decoded-probe9.txt`, `decoded-live9.txt`). This was the first user-approved MMIO write.
+      - Set CLK_ENABLE on camss_csi1/csi1_ahb/csi1rdi/csi1pix (CBCR 0x124/0x128/0x144/0x154): 0x80000000 → 0x00000001. The csi1_clk_src root came up by itself (CMD_RCGR 0x80000000 → 0x0; CFG 0 = XO default `[S]`).
+      - The armed boot was clean. During the Camera app run **all 29 camera clocks/GDSCs were on (0 OFF)**, yet the ISPIF reset still timed out (0xC, 2.0 s) and attempts 2–3 gave 0x2F. ISPIF status stayed 0.
+      - The originals are written back at D0Exit (`LumiaCsi1ClockRestore`).
+      - Also checked: Linux mmcc-msm8994 has no ISPIF/CAMSS block-reset register (only CAMSS_MICRO_BCR), so there is no evidence-based BCR to probe.
+      - **Status of the ISPIF reset investigation:** every clock, power domain, interrupt path, ISP code path, core code path and sensor reply checked so far is ruled out. The reset command is accepted (its bits clear) but reset-done never latches.
+    - **v0.4.8 BUILT 2026-12-01** (Release ARM64, test-signed, DriverVer 0.4.8.0, allowlist + Inf2Cat + verifier PASS; **not yet on device**). It is v0.4.7 with the full-window ISPIF snapshot removed, i.e. v0.4.6's proven-safe probe (29 clocks/GDSCs plus 7 individually verified ISPIF words). The verifier now fails the build if the snapshot or any ISPIF window walk returns.
+      - **Installed over SSH 2026-12-01** (package hashes verified on the phone). All 3 nodes are bound to `oem27.inf` (v0.4.8, `System32\drivers\Lumia950XLSensor.sys` hash matches). The installer's own arm was cleared before an unarmed post-install reboot. The reboot was clean: only our event 1074, no new event 41/1001, no new MEMORY.DMP. The shutdown 0xCE did not recur. The armed test is not run yet.
+      - **Armed test over SSH 2026-12-01: stable, same result as v0.4.6** `[HW]` (`testing/logs/camtrace-2026-11-30/avs-probe-dump-v048.log`, `decoded-probe8.txt`, `decoded-live8.txt`).
+        - The armed boot was clean (no event 41/1001); the probe was active with the arm consumed cleanly.
+        - Camera app: "other apps are using the camera". The trace has 3 OnInitialize attempts: attempt 1 ISPIF reset timeout 0xC (2.0 s), attempts 2–3 0x2F (pixIfAvailable = 0).
+        - Probe, 61 samples: all owned clocks/GDSCs on, only CSI1 off. ISPIF status 0, mask 0x08000000, reset-cmd regs 0x1. Reset-done is never seen.
+        - v0.4.8 is the stable baseline. The whole flow (install, arm, reboot, trace, dump, copy back) now runs over SSH; the user only opens the Camera app.
+      - Build note: the DriverVer date stays 11/30/2026. Inf2Cat rejects a date ahead of UTC, and 12/01 local time was still 11/30 UTC.
+    - **v0.4.7 armed run over SSH, 2026-12-01: hard hang at boot, caused by our driver** `[HW]`.
+      - Driver hash matched v0.4.7, the arm was set and the phone rebooted. Kernel-Power **event 41** (unclean reset) followed, with no event 1001 and no new MEMORY.DMP, so it was a hang/watchdog reset, not a bugcheck. The second boot came up clean, with the arm consumed and the probe inactive.
+      - The only new access is the full ISPIF window read (0x000–0x3FF). Individually read offsets (+0x0, +0x8, +0xC, +0x208, +0x21C–0x224) were safe in v0.4.4–v0.4.6. ⇒ **Some other offset in the ISPIF window hangs the bus when read.** The full-window snapshot is unsafe and must not be retried.
+      - The earlier attempt's shutdown bugcheck 0xCE (`qccamflashtertiary8994`) was a separate, real issue: a Qualcomm driver bug triggered by the install rebind plus an active ETW session.
+    - **v0.4.7 BUILT 2026-11-30** (Release ARM64, test-signed, DriverVer 0.4.7.0, allowlist + Inf2Cat + verifier PASS; **not yet run on device**). Everything from v0.4.6, plus:
+      - Two read-only snapshots of the full ISPIF window 0x000–0x3FF (256 words): one at boot (`IspifDump0`) and one mid-wait (window 1 sample 10, about +1.05 s into the 2.0 s reset wait, `IspifDump1`). Each is taken only when that sample passed the CAMSS AHB clock gate, and each is captured once.
+      - `decode_probe_dump.py` lists the non-zero words of each snapshot and every word that changed between boot and mid-wait.
+      - Caveat `[H]`: if a register in that window is read-to-clear, the snapshot clears it once.
+        - **Core comparison done 2026-11-30 `[V]`:** W10M ARM32 qccamcore and ARM64 AVS run the same OnInitialize up to and including `VFE::Initialize` (where the reset fails). The only ARM32-only call, `ConfigureCsiClockMuxes`, runs after VFE init and is absent from ARM64 entirely, which is relevant for streaming later. No pre-reset software difference was found. Next: a read-only dump of the full ISPIF window at boot and mid-wait (see CAMERA_ROADMAP.md).
+        - Earlier next `[H]`: the biggest W10M→WOA architecture difference is the camera core. W10M used a separate ARM32 `qccamcore8994.sys`; on ARM64 the core is folded into AVS. Compare what the ARM32 core does before the ISP session/reset against the ARM64 AVS OnInitialize (static). Optionally, test CSI1 clocks with clock-controller writes (needs explicit approval).
+        - Earlier next candidates `[H]`: (1) the ARM64 ISP port differs from the original ARM32 ISP in POWER_ON/RESET (ARM64 POWER_ON only logs). Compare them statically. (2) The reset command bits (+0x8/+0xC) stay stuck. A read-only check is possible. (3) The Linux msm_ispif reset also enables CSI1–3 and VFE1 core clocks `[S]`. Not sampled, but the DSDT never enables csi1 at all.
+    - **Device result:** power was held (`PowerHeld` = 1), but the ISPIF reset still timed out, so the hypothesis is refuted. Holding the swept GPIOs kept the flash LED lit; a reboot clears it, and no future build may hold the GPIO sweep.
+- [ ] Physical image capture verified.

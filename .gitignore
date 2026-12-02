@@ -1,0 +1,87 @@
+# Allowlist: everything is ignored unless listed below.
+# Never published: signing keys, any driver/system binary (ours, Qualcomm, Microsoft),
+# patched AVS/ISP builds, DCC files and DCC-derived tables, Ghidra project and decompiles,
+# phone partitions, crash dumps, traces and logs.
+/*
+!/.gitignore
+!/README.md
+!/AGENTS.md
+!/CAMERA_ROADMAP.md
+!/DEVELOPMENT_TRACKER.md
+!/camera/
+!/documentation/
+!/references/
+!/release/
+!/inventory/
+!/tools/
+
+# drivers/camera: source, INFs, build/test scripts (no build output, no packages)
+!/drivers/
+/drivers/*
+!/drivers/camera/
+/drivers/camera/*
+!/drivers/camera/README.md
+!/drivers/camera/build-*.ps1
+!/drivers/camera/*.vcxproj
+!/drivers/camera/create-test-certificate.py
+!/drivers/camera/inf/
+!/drivers/camera/include/
+!/drivers/camera/source/
+!/drivers/camera/tests/
+!/drivers/camera/tools/
+!/drivers/camera/acpi-override/
+!/drivers/camera/avs-patch/
+!/drivers/camera/isp-patch/
+
+# reverse-engineering: our tools, scripts and written reports only
+!/reverse-engineering/
+/reverse-engineering/*
+!/reverse-engineering/tools/
+!/reverse-engineering/dcc/
+/reverse-engineering/dcc/*
+!/reverse-engineering/dcc/*.py
+!/reverse-engineering/analysis/
+/reverse-engineering/analysis/*
+!/reverse-engineering/analysis/*.py
+!/reverse-engineering/ghidra/
+/reverse-engineering/ghidra/*
+!/reverse-engineering/ghidra/scripts/
+!/reverse-engineering/reports/
+/reverse-engineering/reports/*
+!/reverse-engineering/reports/*.md
+
+# testing: deployment scripts and result summaries (no logs, apps or packages)
+!/testing/
+/testing/*
+!/testing/results/
+!/testing/device/
+/testing/device/*
+!/testing/device/*.ps1
+!/testing/device/*.md
+# Holds the maintainer's own SSH public key; running it would authorize that key on your phone.
+/testing/device/Install-LumiaSsh.ps1
+
+# Binaries and secrets anywhere, even inside allowed folders
+*.pfx
+*.pvk
+*.cer
+*.key
+*password*
+*.sys
+*.dll
+*.exe
+*.cat
+*.pdb
+*.lib
+*.obj
+*.etl
+*.dmp
+*.dcc
+*.cab
+*.appx
+*.appxbundle
+*.msix
+*.msixbundle
+*.zip
+__pycache__/
+*.pyc

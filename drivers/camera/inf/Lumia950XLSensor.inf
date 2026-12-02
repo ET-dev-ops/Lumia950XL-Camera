@@ -1,0 +1,62 @@
+; Independent Lumia 950 XL SMIA sensor detection driver - Stage 2.
+; Read-only detection through the recovered ARM64 platform/CCI interface.
+; No capture filter, sensor writes, or private function-table response is provided.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %ProviderName%
+DriverVer   = 11/28/2026,0.2.6.0
+CatalogFile.NTARM64 = Lumia950XLSensor.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+DriverCopyFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+Lumia950XLSensor.sys = 1
+
+[Manufacturer]
+%ProviderName% = Models,NTARM64
+
+[Models.NTARM64]
+%RearDescription%      = Install, ACPI\QCOM2434
+%FrontDescription%     = Install, ACPI\QCOM2439
+%TertiaryDescription%  = Install, ACPI\QCOM2436
+
+[Install.NTARM64]
+CopyFiles = DriverCopyFiles
+SubClass  = StillImage
+DeviceType = 2
+
+[Install.NTARM64.HW]
+AddReg = DeviceSecurity
+
+[DeviceSecurity]
+HKR,, DeviceCharacteristics, 0x10001, 0x00000100
+
+[Install.NTARM64.Services]
+AddService = Lumia950XLSensor,0x00000002,ServiceInstall
+
+[ServiceInstall]
+DisplayName    = %ServiceDescription%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %12%\Lumia950XLSensor.sys
+
+[DriverCopyFiles]
+Lumia950XLSensor.sys
+
+[Strings]
+ProviderName        = "Independent Lumia 950 XL Driver Project"
+RearDescription     = "Lumia 950 XL Rear SMIA Sensor (Stage 2, detection only)"
+FrontDescription    = "Lumia 950 XL Front SMIA Sensor (Stage 2, detection only)"
+TertiaryDescription = "Lumia 950 XL Tertiary SMIA Sensor (Stage 2, detection only)"
+ServiceDescription  = "Lumia 950 XL SMIA Sensor Detection"
+DiskName            = "Lumia 950 XL Sensor Development Media"

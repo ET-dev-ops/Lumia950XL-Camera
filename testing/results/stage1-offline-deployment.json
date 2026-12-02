@@ -1,0 +1,11 @@
+﻿{
+    "Timestamp":  "2026-11-29T02:06:45.1655544+02:00",
+    "TargetVolume":  "\\\\?\\Volume{e0e8808b-2956-4666-9714-26dc43eb10a1}\\",
+    "TargetPath":  "\\\\?\\Volume{e0e8808b-2956-4666-9714-26dc43eb10a1}\\Data\\Lumia950XLCamera-Stage1",
+    "Package":  "C:\\Users\\USER\\Desktop\\Lumia950XL-Kimi-Development\\testing\\device\\phone-package",
+    "DismExitCode":  0,
+    "BootConfigurationChanged":  false,
+    "PhysicalCameraBinding":  false,
+    "OnlineInstallRequired":  true,
+    "Log":  "C:\\Users\\USER\\Desktop\\Lumia950XL-Kimi-Development\\testing\\logs\\stage1-offline-deployment.log"
+}

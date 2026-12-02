@@ -1,0 +1,15 @@
+#include <windows.h>
+#include <ntverp.h>
+
+#define VER_FILETYPE                VFT_DRV
+#define VER_FILESUBTYPE             VFT2_DRV_SYSTEM
+#define VER_FILEDESCRIPTION_STR     "Independent Lumia 950 XL AVStream camera foundation"
+#define VER_INTERNALNAME_STR        "Lumia950XLCamera.sys"
+#define VER_ORIGINALFILENAME_STR    "Lumia950XLCamera.sys"
+#undef VER_PRODUCTNAME_STR
+#define VER_PRODUCTNAME_STR         "Lumia950XL Independent Drivers"
+#undef VER_COMPANYNAME_STR
+#define VER_COMPANYNAME_STR         "Independent Lumia 950 XL Driver Project"
+#define VER_LEGALCOPYRIGHT_STR      "Independent implementation; no third-party binary code included"
+
+#include <common.ver>
