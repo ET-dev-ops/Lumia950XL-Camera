@@ -1,6 +1,6 @@
 # Lumia 950 XL camera for Windows 11 ARM64
 
-This project is building a working rear camera for the Lumia 950 XL (Qualcomm MSM8994) on Windows 11 ARM64. The aim is to match the Windows 10 Mobile camera stack one-to-one, with drivers that behave like the W10M ones. The design is reverse-engineered from the W10M drivers.
+This project is building working rear and front cameras for the Lumia 950 XL (Qualcomm MSM8994) on Windows 11 ARM64. The aim is to match the Windows 10 Mobile camera stack one-to-one, with drivers that behave like the W10M ones. The design is reverse-engineered from the W10M drivers.
 
 Evidence labels used throughout the docs:
 
