@@ -420,6 +420,54 @@ LumiaSensorReadStaticInfo(
     }
 }
 
+/*
+ * v0.5.4b Phase 1 (V054B_MODE_SWITCH_PLAN.md section 4 step 2): build the W10M mode table
+ * (modes.c) from the DCC blocks and the static information just read. Computation only: no
+ * register access. Rear only, and only after a complete static-info read; otherwise the table
+ * stays empty, ModeTableStatus records why, and the fixed mode 4 stays in use.
+ * Interim set, NOT W10M (plan section 4 step 8): RAW10 blocks only and the DPCM flag off, as if
+ * the DCC had no DPCM blocks; the W10M algorithm is otherwise unchanged.
+ */
+static
+void
+LumiaSensorBuildModeTable(
+    _Inout_ PLUMIA_SENSOR_DEVICE_CONTEXT Context
+    )
+{
+    LUMIA_MODE_LIMITS limits;
+
+    PAGED_CODE();
+
+    RtlZeroMemory(&Context->ModeTable, sizeof(Context->ModeTable));
+    Context->ModeTable.Current = LUMIA_MODE_NONE;
+    if (Context->Role != LumiaSensorRear || !Context->Identity.Detected) {
+        Context->ModeTableStatus = STATUS_NOT_SUPPORTED;
+        return;
+    }
+    if (!NT_SUCCESS(Context->StaticInfoStatus)) {
+        Context->ModeTableStatus = Context->StaticInfoStatus;
+        return;
+    }
+    LumiaModesDefaultLimits(&limits);
+    if (!LumiaModesLimitsFromStaticInfo(&limits,
+            Context->StaticInfo1120, (ULONG)sizeof(Context->StaticInfo1120),
+            Context->StaticInfo1700, (ULONG)sizeof(Context->StaticInfo1700))) {
+        Context->ModeTableStatus = STATUS_INVALID_PARAMETER;
+        return;
+    }
+    limits.Raw10Only = TRUE;        /* NOT W10M: interim RAW10-only set */
+    limits.DpcmSupported = FALSE;   /* NOT W10M: as if the DCC had no DPCM blocks */
+    /* Sensor info +0x168/+0x16A (descriptor +0x9A/+0x9C, used by LumiaModesConfigure): the
+     * frame-format extra columns/rows read just before (frameformat.c); 0 if that read failed. */
+    if (Context->FrameFormatValid == 1 && NT_SUCCESS(Context->FrameFormatStatus)) {
+        limits.ExtraColumns = Context->FrameFormatSumColumns;
+        limits.ExtraRows = Context->FrameFormatSumRows;
+    }
+    Context->ModeTableLimits = limits;   /* cmd 0x00 open rebuilds the table from these */
+    Context->ModeTableStatus =
+        LumiaModesBuildFromDcc(&Context->ModeTable, &limits) ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+}
+
 static
 ULONG
 LumiaSensorStaticU16(
@@ -500,6 +548,8 @@ LumiaSensorProbe(
     LumiaFrameFormatRead(Context, Context->Identity.ScanAddress);
     /* v0.5.4a: READ-ONLY static information (W10M read_static_information register set). */
     LumiaSensorReadStaticInfo(Context, Context->Identity.ScanAddress);
+    /* v0.5.4b Phase 1: the W10M mode table from those limits (computation only). */
+    LumiaSensorBuildModeTable(Context);
     LUMIA_SENSOR_LOG(
         DPFLTR_INFO_LEVEL,
         "Sensor detected: role=%d addr=0x%02X model=0x%04X rev=0x%02X mfr=0x%02X smia=0x%02X sensorModel=0x%04X sensorRev=0x%02X sensorMfr=0x%02X fw=0x%02X serial=0x%08X\n",
@@ -647,6 +697,41 @@ LumiaSensorRecordIdentity(
             LumiaSensorAssignDetectionValue(detectionKey, L"BinMinLlp", LumiaSensorStaticU16(b, bs, 0x04));
             LumiaSensorAssignDetectionValue(detectionKey, L"BinMaxLlp", LumiaSensorStaticU16(b, bs, 0x06));
             LumiaSensorAssignDetectionValue(detectionKey, L"BinMinLineBlank", LumiaSensorStaticU16(b, bs, 0x08));
+        }
+        /* v0.5.4b Phase 1 mode table (modes.c): per wrapper index the DCC mode, op-mode bits and
+         * max fps x100, and the FindSensorMode search order, for comparison with the PC model. */
+        {
+            const LUMIA_MODE_TABLE *t = &Context->ModeTable;
+            UCHAR dcc[LUMIA_MODES_MAX_BLOCKS];
+            ULONG ops[LUMIA_MODES_MAX_BLOCKS];
+            ULONG fps[LUMIA_MODES_MAX_BLOCKS];
+            UNICODE_STRING binaryName;
+            ULONG i;
+
+            RtlZeroMemory(dcc, sizeof(dcc));
+            RtlZeroMemory(ops, sizeof(ops));
+            RtlZeroMemory(fps, sizeof(fps));
+            for (i = 0; i < t->Count && i < LUMIA_MODES_MAX_BLOCKS; ++i) {
+                const LUMIA_MODE *m = LumiaModesGet(t, i);
+
+                dcc[i] = m->DccMode;
+                ops[i] = m->Ops;
+                fps[i] = m->Fps100;
+            }
+            LumiaSensorAssignDetectionValue(detectionKey, L"ModeTableStatus", (ULONG)Context->ModeTableStatus);
+            LumiaSensorAssignDetectionValue(detectionKey, L"ModeTableCount", t->Count);
+            LumiaSensorAssignDetectionValue(detectionKey, L"ModeTableHqVideo", t->HqVideoSupported ? 1u : 0u);
+            RtlInitUnicodeString(&binaryName, L"ModeTableLimits");   /* v0.5.4b: LUMIA_MODE_LIMITS */
+            (void)WdfRegistryAssignValue(detectionKey, &binaryName, REG_BINARY,
+                (ULONG)sizeof(Context->ModeTableLimits), &Context->ModeTableLimits);
+            RtlInitUnicodeString(&binaryName, L"ModeTableDcc");
+            (void)WdfRegistryAssignValue(detectionKey, &binaryName, REG_BINARY, t->Count, dcc);
+            RtlInitUnicodeString(&binaryName, L"ModeTableOrder");
+            (void)WdfRegistryAssignValue(detectionKey, &binaryName, REG_BINARY, t->Count, (PVOID)t->Order);
+            RtlInitUnicodeString(&binaryName, L"ModeTableOps");
+            (void)WdfRegistryAssignValue(detectionKey, &binaryName, REG_BINARY, t->Count * (ULONG)sizeof(ULONG), ops);
+            RtlInitUnicodeString(&binaryName, L"ModeTableFps100");
+            (void)WdfRegistryAssignValue(detectionKey, &binaryName, REG_BINARY, t->Count * (ULONG)sizeof(ULONG), fps);
         }
         LumiaSensorAssignDetectionValue(detectionKey, L"PlatformStatus", (ULONG)Context->PlatformStatus);
         LumiaSensorAssignDetectionValue(detectionKey, L"PlatformStage", Context->PlatformStage);

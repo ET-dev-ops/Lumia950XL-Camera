@@ -3,6 +3,7 @@
 
 #include <wdm.h>
 #include <wdf.h>
+#include "lumia_modes.h"
 
 #define LUMIA_SENSOR_POOL_TAG 'SsuL'
 #define LUMIA_SENSOR_LOG_PREFIX "Lumia950XLSensor: "
@@ -779,6 +780,42 @@ typedef struct _LUMIA_SENSOR_DEVICE_CONTEXT {
     ULONG CsiPhyStatusStart[LUMIA_CSI_PHY_STATUS_WORDS];
     ULONG CsiCsidStatusStop[LUMIA_CSI_CSID_STATUS_WORDS];
     ULONG CsiPhyStatusStop[LUMIA_CSI_PHY_STATUS_WORDS];
+    /* v0.5.4b Phase 1 (modes.c): the W10M mode table, built at detection from the static
+     * information and rebuilt at every cmd 0x00 open (W10M library init FUN_00408f64). Guarded by
+     * AvsLock after detection. ModeTableStatus says why the fixed mode 4 stays in use (not rear,
+     * static-info read failed); ModeTableLimits keeps the limits for the rebuild. */
+    NTSTATUS ModeTableStatus;
+    LUMIA_MODE_TABLE ModeTable;
+    LUMIA_MODE_LIMITS ModeTableLimits;
+    /* v0.5.4b Phase 1 steps 4-9 (avsprobe.c, AvsLock): W10M ConfigResolution per cmd 0x3C SET.
+     * With no selection the stream and every answer stay exactly v0.5.4a1 (fixed DCC 4). */
+    BOOLEAN ModeSelected;           /* ModeConfig is the configured selected mode */
+    BOOLEAN ModePending;            /* 0x3C SET with W or H 0: W/H/interval from the next 0x0E (NOT W10M) */
+    ULONG ModePendingOpMode;
+    ULONG ModeCaptureType;          /* last 0x3C SET +0x08 */
+    LUMIA_MODE_REQUEST ModeRequest; /* last FindSensorMode request */
+    LUMIA_MODE_RESULT ModeResult;   /* its result */
+    LUMIA_MODE_CONFIG ModeConfig;   /* the selected mode (valid while ModeSelected) */
+    ULONG ModeConfigStatus;         /* LUMIA_CONFIG_* of the last LumiaModesConfigure */
+    ULONG ModeSelectCount;          /* successful selections */
+    ULONG ModeSwitchCount;          /* selections that changed the DCC mode */
+    ULONG ModeFindFailCount;        /* FindSensorMode found nothing (status 0 answered, NOT W10M) */
+    ULONG ModeConfigFailCount;
+    ULONG ModeUnmappedCount;        /* capture type without an op-mode mapping */
+    ULONG ModeNoTableCount;         /* SET with no mode table */
+    ULONG ModePendingCount;         /* 0x0 SETs */
+    ULONG ModePendingResolved;      /* pending SETs resolved by a 0x0E */
+    ULONG ModePendingWhileStreaming;   /* 0x0E with a size while streaming: left pending */
+    ULONG ModeStreamStopForSet;     /* streams stopped by a selecting SET (W10M FUN_0040323c) */
+    /* v0.5.4b (stream.c, SessionLock): what the last stream start programmed. */
+    ULONG SessionDccMode;           /* DCC mode block streamed */
+    ULONG SessionModeSelected;      /* 1 = from the selection, 0 = v0.5.4a1 fixed mode */
+    ULONG SessionSettleCount;       /* CSIPHY settle written */
+    ULONG SessionLineLengthWritten;    /* 0x0342 (0 = not written) */
+    ULONG SessionFrameLengthWritten;   /* 0x0340 (0 = not written) */
+    ULONG SessionLineLengthReadback;
+    ULONG SessionFrameLengthReadback;
+    ULONG SessionCoarseReadback;       /* 0x0202 */
 } LUMIA_SENSOR_DEVICE_CONTEXT, *PLUMIA_SENSOR_DEVICE_CONTEXT;
 
 /* qccamisp8994 internal IOCTLs (FUN_1400070c0, verified): no input/output buffers. */
@@ -939,10 +976,15 @@ LumiaFrameFormatRead(
     );
 
 /* v0.4.18: W10M cmd 0x16 +0x00..+0x1C for the streamed mode from the parsed frame format.
+ * v0.5.4b: for the given mode (output W/H, frame length, op line length).
  * Returns FALSE (Window zeroed) when no valid frame format was read. Any IRQL. */
 BOOLEAN
 LumiaFrameFormatWindow(
     _In_ PLUMIA_SENSOR_DEVICE_CONTEXT Context,
+    _In_ ULONG OutWidth,
+    _In_ ULONG OutHeight,
+    _In_ ULONG FrameLength,
+    _In_ ULONG LineLength,
     _Out_writes_(LUMIA_AVS_GEOMETRY_WINDOW) ULONG *Window
     );
 
@@ -1086,11 +1128,14 @@ LumiaCsiInitialize(
     _Inout_ PLUMIA_SENSOR_DEVICE_CONTEXT Context
     );
 
-/* W10M FUN_0041ddd4 (CSID) + FUN_0041e8b4 (CSIPHY default mode), exact order. */
+/* W10M FUN_0041ddd4 (CSID) + FUN_0041e8b4 (CSIPHY default mode), exact order.
+ * v0.5.4b: SettleCount from the selected mode's DDR clock (ConfigResolution); 0 = the fixed
+ * DCC 4 value (21). Returns the settle written. */
 _IRQL_requires_max_(PASSIVE_LEVEL)
-VOID
+ULONG
 LumiaCsiStart(
-    _Inout_ PLUMIA_SENSOR_DEVICE_CONTEXT Context
+    _Inout_ PLUMIA_SENSOR_DEVICE_CONTEXT Context,
+    _In_ ULONG SettleCount
     );
 
 /* W10M FUN_0041ee08 after the sensor stream-on: CSID +0x60 clear, CSIPHY +0x164 = 1. */
@@ -1137,12 +1182,14 @@ LumiaSensorSessionPowerDown(
     _Inout_ PLUMIA_SENSOR_DEVICE_CONTEXT Context
     );
 
-/* AVS cmd 0x02 / 0x03 (stream.c). Start returns the AVS status (0 ok, 1 failed). */
+/* AVS cmd 0x02 / 0x03 (stream.c). Start returns the AVS status (0 ok, 1 failed).
+ * v0.5.4b: Mode = a copy of the selected mode's configuration, or NULL for the v0.5.4a1 fixed mode. */
 _IRQL_requires_max_(PASSIVE_LEVEL)
 ULONG
 LumiaSensorSessionStreamStart(
     _Inout_ PLUMIA_SENSOR_DEVICE_CONTEXT Context,
-    _In_ BOOLEAN Configured
+    _In_ BOOLEAN Configured,
+    _In_opt_ const LUMIA_MODE_CONFIG *Mode
     );
 
 _IRQL_requires_max_(PASSIVE_LEVEL)

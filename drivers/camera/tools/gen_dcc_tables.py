@@ -51,6 +51,83 @@ def emit(name, ops):
     return '\n'.join(lines)
 
 
+# v0.5.4b: every DCC mode block the W10M mode builder can publish. Block 18 (RAW14, 0x0E0E) is
+# left out: FUN_00406b20 skips it for its data format, so it never reaches the mode table [V].
+BLOCK_FIRST, BLOCK_LAST = 1, 17
+
+
+def emit_blocks(container, lists):
+    """Emit DCC mode blocks 1-17 as burst lists plus a summary per block.
+
+    modes.c derives the W10M descriptor itself by scanning each block's bursts, as FUN_00411f7c
+    scans the mode register list. The summary fields are decoded here independently, so the PC
+    parity test and the verifier can cross-check the two derivations."""
+    # W10M CDCC index = position of the block among the mode blocks (tag 0xFF00 + n), in file order.
+    cdcc = {}
+    for block in container['blocks']:
+        slot, _ = dcc.slot_for(block['tag'])
+        if slot is not None and slot >= 0x1C:
+            cdcc[slot] = len(cdcc)
+    parts, rows = [], []
+    for number in range(BLOCK_FIRST, BLOCK_LAST + 1):
+        slot = 0x1C + number - 1
+        if slot not in lists:
+            raise SystemExit(f'DCC mode block {number} missing')
+        ops = plain_writes(slot, lists)
+        r = dict(lists[slot])   # last write wins, as in the register-list scan
+        w16 = lambda a: (r.get(a, 0) << 8) | r.get(a + 1, 0)
+        if (r.get(0x0822, 0), r.get(0x0823, 0)) != (0, 0):
+            raise SystemExit(f'block {number}: link bit rate has a fractional part')
+        for reg in (0x0112, 0x0342, 0x0344, 0x0346, 0x0348, 0x034A, 0x034C, 0x034E, 0x0820):
+            if reg not in r or reg + 1 not in r:
+                raise SystemExit(f'block {number}: register {reg:#06x} missing')
+        name = f'g_LumiaDccBlock{number:02d}'
+        parts.append(emit(name, ops))
+        binning = r.get(0x0901, 0x11) if r.get(0x0900, 0) == 1 else 0x11
+        fields = [
+            number, cdcc[slot], f'(USHORT)ARRAYSIZE({name})', name, sum(len(o['data']) for o in ops),
+            f'0x{w16(0x0112):04X}', w16(0x0344), w16(0x0346), w16(0x0348), w16(0x034A),
+            w16(0x034C), w16(0x034E), w16(0x0342), w16(0x0820),
+            w16(0x0304), w16(0x0306), w16(0x0302), w16(0x0300),
+            w16(0x030A), w16(0x0308), w16(0x030C), w16(0x030E),
+            f'0x{binning:02X}', r.get(0x0383, 1), r.get(0x0387, 1), r.get(0x0114, 0xFF),
+        ]
+        fmt = {0x0A0A: 'RAW10', 0x0808: 'RAW8', 0x0A08: 'DPCM 10-8'}.get(w16(0x0112), f'{w16(0x0112):#06x}')
+        rows.append('    { ' + ', '.join(str(f) for f in fields) + ' },'
+                    f' /* {w16(0x0348) - w16(0x0344) + 1}x{w16(0x034A) - w16(0x0346) + 1}'
+                    f' -> {w16(0x034C)}x{w16(0x034E)} {fmt} */')
+    return '\n'.join([
+        '/* v0.5.4b: DCC mode blocks 1-17 (block 18, RAW14, is skipped by W10M for its format). */',
+        *(p + '\n' for p in parts),
+        'typedef struct _LUMIA_DCC_BLOCK {',
+        '    UCHAR DccMode;            /* 1-based DCC mode number (slot 0x1B + n) */',
+        '    UCHAR CdccIndex;          /* W10M CDCC index: position among the mode blocks */',
+        '    USHORT WriteCount;',
+        '    const LUMIA_DCC_WRITE *Writes;',
+        '    USHORT ByteCount;',
+        '    /* Generator summary, for cross-checks only; modes.c scans Writes itself. */',
+        '    USHORT CsiFormat;         /* 0x0112 */',
+        '    USHORT XStart, YStart, XEnd, YEnd;   /* 0x0344/0x0346/0x0348/0x034A */',
+        '    USHORT OutWidth, OutHeight;          /* 0x034C/0x034E */',
+        '    USHORT LineLength;        /* 0x0342 */',
+        '    USHORT LinkMbps;          /* 0x0820 (U16.16 Mbps; fraction 0x0822 checked zero) */',
+        '    USHORT PrePllDiv, PllMult, VtSysDiv, VtPixDiv;   /* 0x0304/0x0306/0x0302/0x0300 */',
+        '    USHORT OpSysDiv, OpPixDiv, OpPreDiv, OpPllMult;  /* 0x030A/0x0308/0x030C/0x030E */',
+        '    UCHAR Binning;            /* 0x0901 if 0x0900 = 1, else 0x11 */',
+        '    UCHAR XOddInc, YOddInc;   /* 0x0383/0x0387 (1 if absent) */',
+        '    UCHAR LaneModeReg;        /* 0x0114 (0xFF if absent) */',
+        '} LUMIA_DCC_BLOCK;',
+        '',
+        'static const LUMIA_DCC_BLOCK g_LumiaDccBlocks[] = {',
+        *rows,
+        '};',
+        '',
+        f'#define LUMIA_DCC_BLOCK_FIRST {BLOCK_FIRST}u',
+        f'#define LUMIA_DCC_BLOCK_LAST {BLOCK_LAST}u',
+        '#define LUMIA_DCC_BLOCK_COUNT ((ULONG)ARRAYSIZE(g_LumiaDccBlocks))',
+    ])
+
+
 def main(dcc_path, out_path, mode_number):
     raw = Path(dcc_path).read_bytes()
     container = dcc.parse_container(raw)
@@ -135,12 +212,14 @@ def main(dcc_path, out_path, mode_number):
         avs_lines.append(f"    {{ {m[0]}, {m[1]}, {m[2]}, {m[3]}, {m[4]}, {m[5]}, 0x{m[6]:08X} }}, /* {m[7]:.2f} fps */")
     avs_lines.append('};')
     avs_text = chr(10).join(avs_lines)
+    blocks_text = emit_blocks(container, lists)
     digest = hashlib.sha256(raw).hexdigest().upper()
     header = f"""/* GENERATED by drivers/camera/tools/gen_dcc_tables.py -- DO NOT EDIT, DO NOT DISTRIBUTE.
  * Source: {Path(dcc_path).name} (CDCC name {container['name']}, format {container['format']:#x})
  * Source SHA-256: {digest}
  * Slot 0 (IDLE) and slot {mode_slot:#x} (mode {mode_number}) expanded with the original
- * cam_drv_SMIApp_apply_register_settings rules (bursts of <= 8 consecutive registers).
+ * cam_drv_SMIApp_apply_register_settings rules (bursts of <= 8 consecutive registers),
+ * plus DCC mode blocks 1-17 for the v0.5.4b mode table (g_LumiaDccBlocks).
  */
 #pragma once
 
@@ -190,6 +269,8 @@ typedef struct _LUMIA_AVS_MODE_DESC {{
 {avs_text}
 
 #define LUMIA_AVS_MODE_COUNT (sizeof(g_LumiaAvsModes) / sizeof(g_LumiaAvsModes[0]))
+
+{blocks_text}
 """
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)

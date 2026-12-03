@@ -17,6 +17,9 @@
  * Not done here (needs separate RE): frame/line length and exposure/gain updates
  * (cam_drv_SMIApp_update_configs), OIS, CSIPHY/CSID/VFE. The sensor streams into an
  * unconfigured CSI receiver; no frame is captured by this build.
+ * (Later: v0.5.0 added the CSI receiver (csi.c), v0.5.3 the 0x0101 orientation, v0.5.4b the
+ * selected mode block with its 0x0342/0x0340 line/frame length. Exposure/gain and OIS are still
+ * not written.)
  */
 #include "lumia_sensor.h"
 #include "lumia_dcc_tables.h"
@@ -349,14 +352,28 @@ LumiaSessionPause(
     (void)LumiaStreamWrite(Context, LUMIA_TABLE_CTRL, 4, 0x0100, 1, &zero);
 }
 
+/*
+ * v0.5.4b Phase 1: the selected mode (avsprobe.c ConfigResolution) when there is one, else exactly
+ * the v0.5.4a1 fixed mode 4 (no 0x0340/0x0342 write). W10M stream start (cam_drv_SMIApp_mode_control
+ * STREAMING, FUN_0040dc44): apply mode block 0x1C+mode (FUN_004138dc), then update_configs
+ * (FUN_00411064): 0x0101 orientation, 0x0342 = descriptor +0x7E (its cache is reset at start, so it
+ * is always written), 0x0340 = +0x8A (written when it differs from the last write; we write it at
+ * every start - same register state), then the unpause. No 0x0104 hold at start: W10M holds only
+ * when it reconfigures a streaming entry (FUN_0040c5b0). Exposure/gain (0x0202/0x0204/0x020E..) are
+ * not written: AEC is not ported (the DCC values stay, as in v0.5.4a1).
+ */
 _Use_decl_annotations_
 ULONG
 LumiaSensorSessionStreamStart(
     PLUMIA_SENSOR_DEVICE_CONTEXT Context,
-    BOOLEAN Configured
+    BOOLEAN Configured,
+    const LUMIA_MODE_CONFIG *Mode
     )
 {
     static const UCHAR one = 0x01;
+    const LUMIA_DCC_BLOCK *block = NULL;
+    const LUMIA_DCC_WRITE *modeWrites = g_LumiaDccMode;
+    ULONG modeCount = (ULONG)LUMIA_DCC_MODE_COUNT;
     ULONG sample;
 
     PAGED_CODE();
@@ -397,6 +414,28 @@ LumiaSensorSessionStreamStart(
         return 0;
     }
 
+    /* v0.5.4b: the selected mode's DCC block (the generated g_LumiaDccBlocks entry). */
+    if (Mode != NULL && Mode->Status == LUMIA_CONFIG_OK) {
+        block = LumiaModesDccBlock(Mode->DccMode);
+    }
+    if (block != NULL && block->Writes != NULL && block->WriteCount != 0 &&
+        Mode->LineLength != 0 && Mode->LineLength <= 0xFFFFu &&
+        Mode->FrameLength != 0 && Mode->FrameLength <= 0xFFFFu) {
+        modeWrites = block->Writes;
+        modeCount = block->WriteCount;
+        Context->SessionDccMode = block->DccMode;
+        Context->SessionModeSelected = 1;
+    } else {
+        block = NULL;
+        Context->SessionDccMode = LUMIA_DCC_MODE_NUMBER;
+        Context->SessionModeSelected = 0;
+    }
+    Context->SessionLineLengthWritten = 0;
+    Context->SessionFrameLengthWritten = 0;
+    Context->SessionLineLengthReadback = 0xFFFFFFFF;
+    Context->SessionFrameLengthReadback = 0xFFFFFFFF;
+    Context->SessionCoarseReadback = 0xFFFFFFFF;
+
     if (!LumiaStreamApplyTable(Context, LUMIA_TABLE_IDLE, g_LumiaDccIdle,
             (ULONG)LUMIA_DCC_IDLE_COUNT)) {
         Context->SessionStartStage = LUMIA_SESSION_STAGE_FAILED;
@@ -405,11 +444,10 @@ LumiaSensorSessionStreamStart(
     }
     Context->SessionStartStage = LUMIA_SESSION_STAGE_IDLE_WRITTEN;
 
-    LumiaCsiStart(Context);
+    Context->SessionSettleCount = LumiaCsiStart(Context, block != NULL ? Mode->SettleCount : 0);
     Context->SessionStartStage = LUMIA_SESSION_STAGE_CSI_STARTED;
 
-    if (!LumiaStreamApplyTable(Context, LUMIA_TABLE_MODE, g_LumiaDccMode,
-            (ULONG)LUMIA_DCC_MODE_COUNT)) {
+    if (!LumiaStreamApplyTable(Context, LUMIA_TABLE_MODE, modeWrites, modeCount)) {
         LumiaCsiStop(Context);
         Context->SessionStartStage = LUMIA_SESSION_STAGE_FAILED;
         LumiaSessionRecordWrites(Context);
@@ -433,6 +471,30 @@ LumiaSensorSessionStreamStart(
         }
         Context->SessionOrientationReadback = LumiaStreamRead8(Context, 0x0101);
     }
+
+    /* v0.5.4b: update_configs line length then frame length (16-bit big-endian, SMIA++). */
+    if (block != NULL) {
+        UCHAR lineLength[2];
+        UCHAR frameLength[2];
+
+        lineLength[0] = (UCHAR)(Mode->LineLength >> 8);
+        lineLength[1] = (UCHAR)Mode->LineLength;
+        frameLength[0] = (UCHAR)(Mode->FrameLength >> 8);
+        frameLength[1] = (UCHAR)Mode->FrameLength;
+        if (!LumiaStreamWrite(Context, LUMIA_TABLE_CTRL, 6, 0x0342, 2, lineLength) ||
+            !LumiaStreamWrite(Context, LUMIA_TABLE_CTRL, 7, 0x0340, 2, frameLength)) {
+            LumiaCsiStop(Context);
+            Context->SessionStartStage = LUMIA_SESSION_STAGE_FAILED;
+            LumiaSessionRecordWrites(Context);
+            return 1;
+        }
+        Context->SessionLineLengthWritten = Mode->LineLength;
+        Context->SessionFrameLengthWritten = Mode->FrameLength;
+    }
+    /* Read-only: what the sensor will stream with (both paths). */
+    Context->SessionFrameLengthReadback = LumiaStreamRead16(Context, 0x0340);
+    Context->SessionLineLengthReadback = LumiaStreamRead16(Context, 0x0342);
+    Context->SessionCoarseReadback = LumiaStreamRead16(Context, 0x0202);
 
     if (!LumiaStreamWrite(Context, LUMIA_TABLE_CTRL, 0, 0x0100, 1, &one) ||
         !LumiaStreamWrite(Context, LUMIA_TABLE_CTRL, 1, 0x0138, 1, &one)) {

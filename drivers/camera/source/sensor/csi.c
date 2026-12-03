@@ -15,6 +15,9 @@
  *  - Inputs (mode 4, 2672x1504 RAW10): 4 lanes [DCC], RAW10 DT 0x2B [DCC + V W10M ch0],
  *    settle 21 from the W10M ConfigResolution formula with the DCC link rate [V formula, DCC rate],
  *    no lane map / PHY 0 / default mode (the ARM64 AVS sends no 0x4F/0x50/0x51/0x52) [HW].
+ *  - v0.5.4b: the settle comes from the selected mode (LumiaModesConfigure: FUN_00407bc8 DDR clock,
+ *    ConfigResolution settle formula); the fixed value above when no mode is selected. Lanes and the
+ *    RAW10 data type are the same for every mode of the interim RAW10 set.
  *
  * Deliberate difference: only CID 0 (the RAW10 image) is routed. W10M also routes the embedded-data
  * channels (DT 0x12 / 0x36), but their virtual channel is not evidenced; the AVS pixel path uses
@@ -173,15 +176,17 @@ LumiaCsiUnmapResources(
 }
 
 _Use_decl_annotations_
-VOID
+ULONG
 LumiaCsiStart(
-    PLUMIA_SENSOR_DEVICE_CONTEXT Context
+    PLUMIA_SENSOR_DEVICE_CONTEXT Context,
+    ULONG SettleCount
     )
 {
     volatile ULONG *csid = Context->CsidBase;
     volatile ULONG *phy = Context->CsiphyBase;
     ULONG offset;
     ULONG group;
+    ULONG settle = SettleCount != 0 ? SettleCount : LUMIA_CSI_SETTLE;
 
     PAGED_CODE();
 
@@ -217,7 +222,7 @@ LumiaCsiStart(
         ULONG base = group * 0x40u;
         LumiaCsiW(Context, phy, base + 0x00, 0u);
         LumiaCsiW(Context, phy, base + 0x04, 0x3Fu);
-        LumiaCsiW(Context, phy, base + 0x08, LUMIA_CSI_SETTLE);
+        LumiaCsiW(Context, phy, base + 0x08, settle);
         LumiaCsiW(Context, phy, base + 0x0C, 0xFFu);
         LumiaCsiW(Context, phy, base + 0x10, 0x22u);
     }
@@ -236,6 +241,7 @@ LumiaCsiStart(
     Context->CsiReadback[5] = LumiaCsiR(phy, 0x144);
     Context->CsiReadback[6] = LumiaCsiR(phy, 0x1EC);
     Context->CsiReadback[7] = LumiaCsiR(phy, 0x1C);
+    return settle;
 }
 
 _Use_decl_annotations_
@@ -362,4 +368,13 @@ LumiaCsiFlushValues(
     LumiaCsiPutBinary(DetectionKey, L"CsiPhyStatusStart", Context->CsiPhyStatusStart, sizeof(Context->CsiPhyStatusStart));
     LumiaCsiPutBinary(DetectionKey, L"CsiCsidStatusStop", Context->CsiCsidStatusStop, sizeof(Context->CsiCsidStatusStop));
     LumiaCsiPutBinary(DetectionKey, L"CsiPhyStatusStop", Context->CsiPhyStatusStop, sizeof(Context->CsiPhyStatusStop));
+    /* v0.5.4b: what the last stream start programmed (stream.c). */
+    LumiaCsiPutULong(DetectionKey, L"SessionDccMode", Context->SessionDccMode);
+    LumiaCsiPutULong(DetectionKey, L"SessionModeSelected", Context->SessionModeSelected);
+    LumiaCsiPutULong(DetectionKey, L"SessionSettleCount", Context->SessionSettleCount);
+    LumiaCsiPutULong(DetectionKey, L"SessionLineLengthWritten", Context->SessionLineLengthWritten);
+    LumiaCsiPutULong(DetectionKey, L"SessionFrameLengthWritten", Context->SessionFrameLengthWritten);
+    LumiaCsiPutULong(DetectionKey, L"SessionLineLengthReadback", Context->SessionLineLengthReadback);
+    LumiaCsiPutULong(DetectionKey, L"SessionFrameLengthReadback", Context->SessionFrameLengthReadback);
+    LumiaCsiPutULong(DetectionKey, L"SessionCoarseReadback", Context->SessionCoarseReadback);
 }

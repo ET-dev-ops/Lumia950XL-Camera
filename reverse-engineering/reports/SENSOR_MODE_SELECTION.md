@@ -150,15 +150,49 @@ The crop windows were checked in the raw DCC registers: DCC 13 and 16 read x 133
   - it has the op-mode bit.
 - **Op-mode bit for video (opMode 4):**
   - interval < 31.25 ms → HS_VIDEO;
+  - flag 0x10 in ctx+0x2E500 (the call's last stack argument) → VIDEO, without the HQ checks;
   - interval ≥ 38.461 ms and H > 720 → HQ_VIDEO;
   - bHq and 16:9 and H > 720 → HQ_VIDEO;
+  - both HQ cases also need ctx+0x74 ≥ 720 or ctx+0x74 = 0;
   - otherwise VIDEO.
-  - 800×448 is treated as 1280×720.
-- **Tie rule:**
-  - Preview and plain video pick the covering mode with the **lowest op pixel clock**.
+  - 800×448 is treated as 1280×720, but the aspect test keeps the original 800×448 value (178).
+- **Tie rule** (corrected 2026-12-03 from the asm, section 7.1):
+  - Preview and plain video take the first covering mode, then switch only to a covering mode with the **same zoom ratio (+0x8E8, the same field of view) and a lower op pixel clock** (+0x7C = op kHz × 1000). A crop mode with a lower clock does not win against a full-FOV mode.
   - Still, HS video and HQ video pick the **first** covering mode, which is the largest one of that aspect.
 - **Zoom:** cmd 0x3D calls it with zoom 0.0 (literal at 0x402628). Cmd 0x5B passes the request's zoom.
-- **Fallback:** the upscale candidate with the smallest factor; otherwise "Matching sensor mode not found".
+- **Fallback:** with zoom 0.0, the **first** upscale candidate in search order (not the smallest factor); otherwise "Matching sensor mode not found".
+
+### 7.1 Zoom ratios and the exact tie logic (2026-12-03, Ghidra asm, PC only) `[V]`
+
+**Zoom ratios** (mode +0x8E0/+0x8E4/+0x8E8, float32):
+- **FUN_004068bc** runs at the end of the mode-list build (FUN_00408f64, after the sort).
+  - It walks the sorted list. A new group starts at an entry whose window aspect differs by ≥ 7 from the current group start.
+  - The group's maximum window width/height are taken over the following entries that are within 7 of the start.
+  - +0x8E0 = W / maxW, +0x8E4 = H / maxH, **+0x8E8 = 1.0f / +0x8E0**. So +0x8E8 is the field-of-view ratio: 1.0 for full-width windows (binned or not), 2.0 for the 2672×1504 centre crops.
+- **FUN_00404de4** (ConfigResolution step 8, only while not streaming) rebases the ratios on the new current mode (DAT_0043f034 = the FindSensorMode result).
+  - It applies to every entry whose window aspect is within 8 of the current mode's.
+  - The current mode itself gets exactly 1.0.
+- FUN_00406b20 writes 0.0 to +0x8E0/+0x8E4 when it builds a mode. The literal at 0x407480 is 0.0; the real values come later from FUN_004068bc.
+
+**Loop state** (asm 0x404a8c–0x404cde). With z the request zoom:
+- local_90 is 0xFFFFFFFF for the pixel-rate criterion (preview, plain video), else 0. Both branches share it.
+- Covering branch (output ≥ request):
+  - The first covering mode (s16 = 0.0, z = 0 or z = its zoom) becomes the pick. If local_90 = 0 the loop ends there; otherwise local_90 = its clock and s16 = its zoom.
+  - A later mode replaces it if (z ≥ zoom and s16 < zoom) or (zoom = s16 and clock < local_90).
+- Upscale branch (output smaller, at least the minimum W/H):
+  - factor = max(reqW/W, reqH/H) in float32.
+  - If factor < s17 (initially 1e9), or it is equal and the clock is lower, then:
+    - if s19 = 0 and (z = 0 or z = zoom): take this mode and set s19/s17/local_90;
+    - also take it if z ≥ zoom and s19 < zoom.
+  - **With z = 0 only the first upscale candidate is ever taken.** That candidate also overwrites local_90 with its clock.
+- The covering pick wins over the upscale pick. The log prints the factor as `u32(factor × 1000.0f)`.
+
+**Float32 elsewhere:** the FUN_00406b20 derate is `u32((float)(W+32) / (float)op_ll * (float)op_kHz)` (vcvt toward zero; asm 0x406e26–0x406e44).
+
+**Effect on the model** (`dcc_mode_descriptors.py`, now float32-faithful, with `zoom_initial`/`zoom_rebase`):
+- No table row changed (the float32 derate gives the same values).
+- The picks for preview, photo, 720p/1080p video and the interim RAW10 set are unchanged.
+- One pick changed: 4K video with DPCM is now **DCC 13** (the first 2672×1504 crop in search order), not DCC 16.
 
 Picks from the model (VT 4, DPCM supported):
 
@@ -171,7 +205,7 @@ Picks from the model (VT 4, DPCM supported):
 | Video 1280×720 @30 | DCC 11 |
 | Video 1920×1080 @30 (HQ) | DCC 13, 2672×1504 crop |
 | Video 1920×1080 @60 (HS) | DCC 10, 2672×1504 binned |
-| Video 3840×2160 @30 / @24 | upscale of DCC 16 2672×1504 crop ×1.44 `[H]` (Q4) |
+| Video 3840×2160 @30 / @24 | upscale of DCC 13 2672×1504 crop ×1.437 (first upscale candidate, section 7.1; Q4) |
 
 ## 8. Open questions
 
@@ -183,7 +217,7 @@ Picks from the model (VT 4, DPCM supported):
 - **Q3. Initial pixel-rate limit (DAT_0083b39c):** taken as 0 on first power-up. If it were set, full-width DPCM modes 8/9 would get their line length stretched and could become video modes.
 - **Q4. 4K:**
   - In the model, no mode supports native 3840×2160 video, and full-width DPCM is over the 465 MHz VFE limit after derating.
-  - Before relying on the upscale result, check the upscale tie rule in FindSensorMode and the AVS's minimum-size fields.
+  - The upscale tie rule is now checked (section 7.1): with zoom 0 the first candidate wins. Still open: the AVS's minimum-size fields (+0x28/+0x2C) and whether W10M's 4K path used cmd 0x5B with a non-zero zoom.
 - **Q5. Chip class:** the SoC id → class lookup (FUN_00420850, MMIO 0xFD510000 + 0x2028, table at 0x460dd0) is not decoded. MSM8994 = id 207 is from public tables `[H]`.
 
 ## 9. Plan for W10M parity (each phone step needs approval)
@@ -524,3 +558,58 @@ Target: `analysis/ghidra-input/qccamavs8994.arm64.sys` (sha256 `f5b1542d…92314
 - **The test client must pair the preview aspect with the photo aspect.** `MediaCapture-Test.ps1` always takes the largest preview (2560×1440, 16:9). It needs a preview-size option (for example 1440×1080 for a 4:3 photo).
 - The out-of-session detection reply (v0.5.4a1) stays: it only unlocks the pin clamp. The still size itself is governed by the in-session reply.
 - Not checked: whether the W10M ARM32 AVS has the same record clamp. It does not matter here, because Windows 11 runs the ARM64 AVS.
+
+### 11.9 The frame-rate configuration after FindSensorMode, ported (2026-12-03, Ghidra, PC only) `[V]`
+
+v0.5.4b Phase 1 steps 4–10 port the part of ConfigResolution (§11.3 steps 4–7) that turns the found mode into register values. Code: `LumiaModesConfigure` in `drivers/camera/source/sensor/modes.c`; model: `configure()` in `reverse-engineering/dcc/dcc_mode_descriptors.py`; the two match exactly on the parity script (below).
+
+**The chain `[V]`:**
+1. **FUN_0040ae9c (usage and pixel-rate limit by op mode):**
+   - op 1 → viewfinder (usage 0), or HS still (9) with keep-streaming; limit 465 MHz.
+   - op 2 → still (2); limit 508 MHz.
+   - op 4 → HS video (8) if interval < 0x7A12 (31,250 µs) and the mode has the HS-video bit; else video (5) without the HQ bit, else HQ video (7). Limit 465 MHz, but HQ video uses `HqLimitKhz / 1000` = 320.
+   - Any other op fails (status BAD_OP).
+2. **FUN_00407544 (frame-rate request):**
+   - fps×100 = (u16)(1e8 / interval), computed in double; 0 → 1500.
+   - Still: 1e8 / the mode's MinFrameInterval (its fastest rate). The fixed rate is used only for HS video.
+   - Client min frame blanking = ((t >> 1) + t × 32) / 1000, with t = the mode's line time (+0x8CC). User line length = output width + 32.
+3. **FUN_0040c5b0 (limits and line length):**
+   - The binning byte picks the limit set: 0x11 → full (0x1140/0x1142/0x1146/0x114A); else binned (0x1700/0x1702/0x1706, with the 0x114A copy).
+   - ll = max(mode ll, user ll), rounded up to even, clamped to the max line length.
+   - Wanted rate = the fixed rate, else min(request, the mode's max rate).
+4. **FUN_004128cc (frame timing):**
+   - **Pixel-rate stretch:** the active width (extra columns + scaled window width) times op/limit decides a minimum line length, rounded up to even and clamped.
+   - **Client blanking:** if min blank × ll / vt is below the client's blanking time, fblank = **extra rows** + vt × time / ll + 1.
+   - min fll = window height / (sub × bin) + fblank, raised to the sensor min fll.
+   - required fll = (vt × 1000 / wanted) × 100 / ll. Below min → fastest (min fll). Above the max fll → line length to its max, recompute, clamp the frame length.
+   - Actual fps×100 = vt / (fll × ll); op line length = ll × op / vt; line time = op ll × 10000 / (op / 100).
+5. **FUN_00407bc8 (feedback):** frame interval = 1e8 / fps; DDR clock = op kHz × bits / op lanes / 2 × 1000 (bits 8 for format codes 1/7, 6 for code 4, else 10); **the mode's line time (+0x8CC) is replaced by the new one**, so it carries over into the next configuration.
+6. **FUN_00403a10 (CSI):** settle = (4e9 / DDR + 100) × 200e6 / 1e9 + 0.5, truncated; channel rate = DDR / bpp × op lanes × 2.
+
+**Descriptor +0x9A/+0x9C `[V]`:** FUN_00411f7c copies sensor info +0x168/+0x16A (the frame-format extra columns/rows) into the descriptor. Its special cases (type 10/0xEACA statistics lines, the 0x21C7/0x4541 long-exposure sensors) do not apply to this sensor (model 0x0298). On the phone they are 0 columns and **4 rows** `[HW]` (frame-format sums 0x40000, `ModeTableLimits`; an earlier note here said both were 0). The extra rows only enter the client-blanking branch, which none of the tested requests reaches: the model gives the same results with 0 or 4.
+
+**State `[V]`:**
+- W10M's open (cmd 0x00) runs the library init FUN_00402e0c → FUN_00408f64, which rebuilds the mode table, so the line times start fresh in each session. The driver rebuilds its table at cmd 0x00 too.
+- The frame interval answered in cmd 0x15/0x0E (+0x8D0) is the request's interval (+0x8D8), set after SetSensorModeOffLine.
+
+**Not ported, labelled NOT W10M in the source:**
+- The exposure-limited rate (a min() with 1e8 / (margin + 1) / ll …): AEC is not ported, so no exposure limits the rate.
+- The MSM8994 derate of the channel rate (as since v0.4.17).
+- Guards where W10M would divide by zero (status TRAP; never reached on the parity script).
+- ARM64 request handling: a 0×0 SET left pending for cmd 0x0E, a failed search falling back to fixed mode 4, a 0 interval answered with the configured interval.
+
+**Parity:** the PC test (`drivers/camera/tests/pc/modes_parity.{c,py}`) adds configuration commands: every wrapper × op mode × 27 intervals × keep-streaming, 30,000 random calls in sequence (so the carried line time is tested), and FindSensorMode → configure chains, over 6 limit sets (including a pixel-rate-stretch set with 3000 extra columns and a client-blanking set). **912,375 configurations (593,662 OK, statuses only OK/BAD_MODE/BAD_OP), identical to the model**, with every result flag exercised.
+
+**Model results for the expected requests (interim RAW10 set, phone limits) `[H]` until tested:**
+- Preview 2560×1440 @30 → DCC 4, 0x0340 2549, 30.00 fps. Preview 1440×1080 @30 → DCC 5, 2549, 30.00 fps.
+- Still 4160×3120 → DCC 3, 0x0340 3831, 20.63 fps. Stills 4192×2358, 5344×3008 and 1920×1080 → DCC 2, 3094, 25.54 fps.
+- 1080p30 video → DCC 6 (HQ, limit 320 MHz). 1080p60 → no mode.
+- DDR 576 MHz (DCC 4–7) and 595.2 MHz (DCC 1–3); the settle count is 21 for both.
+
+### 11.10 v0.5.4b on the phone: the mode switch works (2026-12-03, user approved) `[HW]`
+
+Driver 0.5.4.2 (Release), logs `testing/logs/camtrace-2026-12-03-v054b/`; full results in `V054B_MODE_SWITCH_PLAN.md` §6.
+- **Preview:** the ARM64 0x3C SET arrives as 0×0 and the size comes in the next 0x0E, as found in Phase 0 (§11.2). The pending-request path completes it before cmd 0x02. 16:9 2560×1440 → DCC 4, 4:3 1440×1080 → DCC 5; 0x0340 = 2549 and 0x0342 = 6024 are written and read back; the sensor runs at 30 fps (frame gaps 33.3 ms, was 53.7 ms). This confirms §11.3's worked example on hardware.
+- **Snapshots (ISP trace CAMIF):** 4192×2358 and 1920×1080 → 5344×3008 (DCC 2); 4160×3120 under a 4:3 preview → 4992×3744 (DCC 3). The main scaler only downscales. The §11.8 prediction holds: with a 4:3 preview the 4:3 still is not clamped and selects DCC 3, the W10M pick.
+- The AVS sends cmd 0x03 before each snapshot SET and cmd 0x02 after it, so the driver's stop-for-SET safety net was never used (counter 0).
+- The phone's frame-format extra rows are 4, not 0 (§11.9 corrected); the tested configurations do not depend on it.

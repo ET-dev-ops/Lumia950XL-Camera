@@ -39,6 +39,26 @@ OP_PREVIEW, OP_STILL, OP_VIDEO_ANY, OP_HS_STILL = 0x1, 0x2, 0x4, 0x8
 OP_VIDEO, OP_HS_VIDEO, OP_HQ_VIDEO = 0x20000000, 0x40000000, 0x80000000
 
 
+def f32(x):
+    """Round a Python float to IEEE single (round to nearest even), as the W10M ARM32 VFP code computes.
+    One f64 +,-,*,/ of two f32 values followed by this rounding is the correctly rounded f32 result
+    (53 >= 2*24 + 2), so f32(a / b) and f32(a * b) are exact f32 operations for f32 inputs."""
+    return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+def s32(v):
+    """A u32 request field read as the signed int the W10M compares (cmp/blt) and vcvt.f32.s32 use."""
+    v &= 0xFFFFFFFF
+    return v - (1 << 32) if v & 0x80000000 else v
+
+
+def u32_of_f32(x):
+    """vcvt.u32.f32: round toward zero, saturating at 0 and 0xFFFFFFFF."""
+    if x != x or x <= 0.0:
+        return 0
+    return min(int(x), 0xFFFFFFFF)
+
+
 def triples(raw):
     out = []
     for i in range(0, len(raw) - len(raw) % 3, 3):
@@ -148,7 +168,11 @@ def wrapper(rows, args):
         if args.derate:  # SoC id != 0x10/0x17 class -> derated by (W+32)/op_line_length [V]
             # op line length = line_length*(op/100)/(vt/100) (FUN_004128cc, param_1[0x41]) [V]
             op_ll = (d["line_length"] * (d["op_khz"] // 100)) // (d["vt_khz"] // 100)
-            pix = int((d["out"][0] + 0x20) / op_ll * d["op_khz"])
+            d["op_ll"] = op_ll
+            # float32 as in the binary (0x406e26..0x406e44): vcvt.f32.s32 (W+32), vcvt.f32.s32 op_ll,
+            # vcvt.f32.u32 op_khz, vdiv.f32, vmul.f32, vcvt.u32.f32 (toward zero) [V]
+            q = f32(float(f32(d["out"][0] + 0x20)) / f32(op_ll))
+            pix = u32_of_f32(f32(q * f32(d["op_khz"])))
         d["pix_derated"] = pix
         nu = ~d["usage"] & 0xFFFFFFFF
         ops = 0
@@ -170,6 +194,11 @@ def wrapper(rows, args):
                 ops |= OP_HQ_VIDEO | OP_VIDEO_ANY
         d["ops"] = ops
         d["min_interval_us"] = 100000000 // d["fps100"] if d["fps100"] else 0
+        # mode +0x8CC = descriptor +0x74: op line time (ns) from the build-time FUN_004128cc run
+        # (mode line length, no pixel-rate limit) [V]; updated by every configure() (feedback FUN_00407bc8)
+        if d["vt_khz"] // 100 and d["op_khz"] // 100:
+            op_ll = ((d["line_length"] * (d["op_khz"] // 100)) // (d["vt_khz"] // 100)) & 0xFFFF
+            d["line_ns"] = (op_ll * 10000) // (d["op_khz"] // 100)
         if ops:
             pub.append(d)
     # FUN_00406a58: insertion sort on WOI aspect (x100, |diff| < 7 = same) then WOI pixel count.
@@ -192,59 +221,295 @@ def wrapper(rows, args):
                 break
             k -= 1
         order.insert(k, d)
+    zoom_initial(order)
     return pub, order
 
 
-USAGE = {1: OP_PREVIEW, 2: OP_STILL}
+def _set_zoom(d, ref_w, ref_h):
+    d["zoom_x"] = f32(f32(d["woi"][0]) / f32(ref_w))   # mode +0x8E0
+    d["zoom_y"] = f32(f32(d["woi"][1]) / f32(ref_h))   # mode +0x8E4
+    d["zoom"] = f32(1.0 / d["zoom_x"])                  # mode +0x8E8 (logged as "Zoom" x100)
 
 
-def find_sensor_mode(order, w, h, op_mode, interval_us, min_w=0, min_h=0, hq_supported=False):
-    """FindSensorMode (FUN_004049a4) with zoom 0.0 (cmd 0x3D passes s0 = 0.0f, literal at 0x402628) [V]."""
-    note = ""
-    if op_mode == 4:
+def zoom_initial(order):
+    """FUN_004068bc (end of FUN_00408f64, after the sort) [V]: field-of-view ratios per sorted entry.
+    A group starts at an entry whose WOI aspect differs by >= 7 from the current group start; the
+    group's max WOI width/height are taken over the following entries with |aspect diff| < 7.
+    +0x8E0 = W / maxW, +0x8E4 = H / maxH, +0x8E8 = 1.0f / +0x8E0 (float32)."""
+    group_aspect, gw, gh = 0, 1, 1
+    for i, d in enumerate(order):
+        a = d["aspect"]
+        if abs(group_aspect - a) > 6:
+            group_aspect, (gw, gh) = a, d["woi"]
+            for e in order[i + 1:]:
+                if abs(a - e["aspect"]) > 6:
+                    break
+                gw, gh = max(gw, e["woi"][0]), max(gh, e["woi"][1])
+        _set_zoom(d, gw, gh)
+
+
+def zoom_rebase(order, cur):
+    """FUN_00404de4 [V]: ConfigResolution step 8, only while the sensor is not streaming (ctx+0x2E736 = 0).
+    Rebases the ratios on the current mode (DAT_0043f034) for every entry whose WOI aspect is within
+    |diff| < 8 of the current mode's; the current mode itself gets exactly 1.0."""
+    cw, ch = cur["woi"]
+    a = cw * 100 // ch
+    for e in order:
+        if abs(a - e["aspect"]) < 8:
+            _set_zoom(e, cw, ch)
+    cur["zoom_x"] = cur["zoom_y"] = cur["zoom"] = 1.0
+
+
+F32_1E9 = f32(1e9)
+
+
+def find_sensor_mode(order, w, h, op_mode, interval_us, min_w=0, min_h=0, hq_supported=False,
+                     zoom=0.0, flags=0, ctx74=0, keep_streaming=False, info=None):
+    """FindSensorMode (FUN_004049a4), instruction for instruction (asm 0x4049a4..0x404d72) [V].
+
+    Inputs as ConfigResolution (FUN_00403a10) passes them: r0 op mode (+0x08), r1/r2 W/H (+0x00/+0x04),
+    r3 min W (+0x28), stack min H (+0x2C), interval (+0x1C), flags = ctx+0x2E500, s0 zoom (cmd 0x3D: 0.0f,
+    literal at 0x402628; cmd 0x5B: the request's zoom). ctx74 = ctx+0x74, keep_streaming = ctx+0x2B778,
+    hq_supported = ctx+0x2E738.
+    Returns (mode or None, note, upscale factor x1000 as logged, or None); `info` (a dict) receives
+    the searched mask, the interval used and whether the pixel-rate criterion applied."""
+    note = []
+    z = f32(zoom)
+    aspect = ((w * 100) & 0xFFFFFFFF) // h   # uVar5, from the ORIGINAL request size [V]
+    rw, rh = s32(w), s32(h)                  # local_8 / local_4
+    mask = op_mode                     # uVar4
+    rate = False                       # local_90 = 0xFFFFFFFF ("lower pixel rate preferred")
+    if keep_streaming:
+        mask = OP_HS_STILL
+        note.append("keep streaming: HS still")
+        if interval_us < 0x1046A:
+            interval_us = 0x1046A      # "faster than 15 fps HS_STILL, cap at 15fps"; then LAB_00404b1a with 8
+            note.append("capped at 15 fps")
+    elif op_mode == 4:
         if (w, h) == (800, 448):
-            w, h = 1280, 720
-        aspect = w * 100 // h
-        if interval_us < 0x7A12:
-            mask, note = OP_HS_VIDEO, "HS video (< 32 fps)"
-        elif interval_us >= 0x963D and h > 720:
-            mask, note = OP_HQ_VIDEO, "HQ video (<= 26 fps, > 720 lines)"
-        elif hq_supported and aspect > 169 and h > 720:
-            mask, note = OP_HQ_VIDEO, "HQ video (> 26 fps 16:9 > 720 lines)"
+            rw, rh = 1280, 720
+        mask = OP_VIDEO
+        hq_ok = rh > 720 and (ctx74 >= 720 or ctx74 == 0)
+        if interval_us <= 0x7A11:
+            mask = OP_HS_VIDEO
+            note.append("HS video (faster than 32 fps)")
+        elif flags & 0x10:
+            rate = True
+            note.append("video")
+        elif interval_us < 0x963D:
+            if hq_supported and aspect > 169 and hq_ok:
+                mask = OP_HQ_VIDEO
+                note.append("HQ video (> 26 fps, 16:9, > 720 lines)")
+            else:
+                rate = True
+                note.append("video")
+        elif hq_ok:
+            mask = OP_HQ_VIDEO
+            note.append("HQ video (26 fps or slower, > 720 lines)")
         else:
-            mask, note = OP_VIDEO, "video"
+            rate = True
+            note.append("video")
     else:
-        mask = USAGE[op_mode]
-    aspect = w * 100 // h
-    # Only plain video (0x20000000) and preview (1) set local_90 = 0xFFFFFFFF ("lower pixel rate preferred").
-    # HS video, HQ video and still jump to the loop with local_90 = 0 and take the first covering mode [V]
-    pixel_rate_criterion = mask in (OP_VIDEO, OP_PREVIEW)
-    best, best_pix = None, None
-    up, up_factor, up_pix = None, 1e9, None
+        rate = mask in (OP_VIDEO, OP_PREVIEW)
+    if info is not None:
+        info.update(mask=mask, interval=interval_us, rate=rate)
+    min_w, min_h = s32(min_w), s32(min_h)
+    l90 = 0xFFFFFFFF if rate else 0    # pixel clock of the current pick (shared by both branches)
+    f20, f21, f22 = 0.0, F32_1E9, 0.0  # covering zoom, upscale factor, upscale zoom (s16, s17, s19)
+    l88 = l8c = None                   # covering pick, upscale pick
+    fw, fh = f32(rw), f32(rh)
     for d in order:
-        if abs(aspect - d["out_aspect"]) >= 8:
+        if abs(s32(aspect - d["out_aspect"])) > 7:
             continue
         if not (d["min_interval_us"] <= interval_us or mask == OP_STILL):
             continue
         if not (d["ops"] & mask):
             continue
         ow, oh = d["out"]
-        if ow >= w and oh >= h:
-            if best is None:
-                best, best_pix = d, d["op_khz"]
-                if not pixel_rate_criterion:
+        f = d["zoom"]
+        clk = (d["op_khz"] * 1000) & 0xFFFFFFFF    # mode +0x7C = descriptor +0x70 * 1000
+        if ow >= rw and oh >= rh:
+            if f20 == 0.0 and (z == 0.0 or z == f):
+                l88 = d
+                if l90 == 0:
                     break
-            elif d["op_khz"] < best_pix:
-                best, best_pix = d, d["op_khz"]
+                l90, f20 = clk, f
+            if (z >= f and f20 < f) or (f20 == f and clk < l90):
+                l90, l88, f20 = clk, d, f
         elif ow >= min_w and oh >= min_h:
-            f = max(w / ow, h / oh)
-            if f < up_factor or (f == up_factor and up_pix is not None and d["op_khz"] < up_pix):
-                up, up_factor, up_pix = d, f, d["op_khz"]
-    if best:
-        return best, note
-    if up:
-        return up, note + f" upscaled x{up_factor:.3f}"
-    return None, note + " not found"
+            fx, fy = f32(fw / ow), f32(fh / oh)
+            fac = fx if fx > fy else fy     # vcmpe s2, s0; bgt keeps s2
+            if fac < f21 or (fac == f21 and clk < l90):
+                if f22 == 0.0 and (z == 0.0 or z == f):
+                    l8c, f22, l90, f21 = d, f, clk, fac
+                if z >= f and f22 < f:
+                    l90, l8c, f21, f22 = clk, d, fac, f
+    if l88 is not None:
+        return l88, " ".join(note), None
+    if l8c is not None:
+        x1000 = u32_of_f32(f32(f21 * 1000.0))
+        return l8c, " ".join(note + [f"upscaled x{x1000 / 1000:.3f}"]), x1000
+    return None, " ".join(note + ["not found"]), None
+
+
+USAGE_VF, USAGE_STILL, USAGE_VIDEO, USAGE_HQ_VIDEO, USAGE_HS_VIDEO, USAGE_HS_STILL = 0, 2, 5, 7, 8, 9
+CFG_OK, CFG_BAD_MODE, CFG_BAD_OP, CFG_TRAP = 0, 1, 2, 3
+CF_PIXEL_RATE, CF_LL_STRETCHED, CF_FASTEST, CF_MAX_FLL, CF_FLL_CLAMPED, CF_HFR, CF_CLIENT_BLANK = (
+    0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x40)
+M32 = 0xFFFFFFFF
+
+
+def _fps_request(interval_us):
+    """FUN_00407544: (ushort)(short)(longlong)(100000000.0 / (double)(uint)interval) [V]."""
+    q = 100000000.0 / float(interval_us & M32)
+    return (int(q) & 0xFFFF) if q > 0.0 else 0
+
+
+def configure(d, args, op_mode, interval_us, keep_streaming=False):
+    """ConfigResolution after FindSensorMode, for one published mode d [V]:
+      FUN_0040ae9c  usage mode and pixel-rate limit
+      FUN_00407544  SetSensorModeOffLine real call: the frame_rate request
+      FUN_0040c5b0  cam_drv_SMIApp_config: line length, wanted frame rate (the exposure clause is NOT modelled)
+      FUN_004128cc  frame length, actual frame rate, op line length, line time
+      FUN_00407bc8  feedback: frame interval, DDR clock (and mode +0x8CC = the new line time)
+      FUN_00403a10  MIPI settle count (chip class 0x15), channel rate before the derate
+    args needs: hq_limit_mhz, op_lanes and the limit sets (min_fll, max_fll, max_ll, min_fblank, bin_*,
+    extra_columns, extra_rows). Returns a dict; on success d['line_ns'] is updated like W10M's feedback."""
+    c = dict(status=CFG_OK, wrapper=d["wrapper"], dcc_mode=d["dcc_mode"], op_mode=op_mode, interval_us=interval_us,
+             usage=0, limit=0, req_fps=0, fixed_fps=0, blank_us=0, user_ll=0, wanted=0, ll=0, fll=0, min_fll=0,
+             req_fll=0, max_llpck=0, fps=0, op_ll=0, line_ns=0, frame_interval=0, vt_hz=0, op_hz=0, ddr_hz=0,
+             settle=0, channel_pps=0, flags=0)
+
+    def trap():
+        c["status"] = CFG_TRAP  # NOT W10M guard: W10M executes udf (divide by zero)
+        return c
+
+    ops, vt, op = d["ops"], d["vt_khz"], d["op_khz"]
+    if op_mode == 1:
+        c["usage"], c["limit"] = (USAGE_HS_STILL if keep_streaming else USAGE_VF), 0x1D1
+    elif op_mode == 2:
+        c["usage"], c["limit"] = USAGE_STILL, 0x1FC
+    elif op_mode == 4:
+        if interval_us < 0x7A12 and ops & OP_HS_VIDEO:
+            c["usage"], c["limit"] = USAGE_HS_VIDEO, 0x1D1
+        elif not ops & OP_HQ_VIDEO:
+            c["usage"], c["limit"] = USAGE_VIDEO, 0x1D1
+        else:
+            c["usage"], c["limit"] = USAGE_HQ_VIDEO, args.hq_limit_mhz  # DAT_00449ca4
+    else:
+        c["status"] = CFG_BAD_OP
+        return c
+    if c["usage"] == USAGE_STILL:
+        if not d["min_interval_us"]:
+            return trap()
+        c["req_fps"] = _fps_request(d["min_interval_us"])
+    elif interval_us == 0:
+        c["req_fps"] = 1500
+    else:
+        c["req_fps"] = _fps_request(interval_us)
+    if c["usage"] == USAGE_HS_VIDEO:
+        c["fixed_fps"] = c["req_fps"]
+        c["flags"] |= CF_HFR
+    t = d.get("line_ns", 0)
+    c["blank_us"] = (((t >> 1) + t * 32) & M32) // 1000
+    c["user_ll"] = (d["out"][0] + 0x20) & 0xFFFF
+    if d["binning"] == 0x11:
+        min_fll, max_fll, max_ll, min_fblank = args.min_fll, args.max_fll, args.max_ll, args.min_fblank
+    else:
+        min_fll, max_fll, max_ll, min_fblank = args.bin_min_fll, args.bin_max_fll, args.bin_max_ll, args.bin_min_fblank
+    ll = d["line_length"]
+    if ll < c["user_ll"]:
+        ll = c["user_ll"]
+    if ll & 1:
+        ll = (ll + 1) & 0xFFFF
+    ll = min(ll, max_ll)
+    if c["fixed_fps"]:
+        wanted = c["fixed_fps"]
+    else:
+        wanted = M32  # exposure clause not modelled (NOT W10M)
+        if c["req_fps"] and c["req_fps"] < wanted:
+            wanted = c["req_fps"]
+        wanted = min(wanted, d["fps100"] & 0xFFFF)
+    wanted &= 0xFFFF
+    c["wanted"] = wanted
+    if c["limit"] and c["limit"] < op // 1000:
+        c["flags"] |= CF_PIXEL_RATE
+        dd = (d["subsample"] >> 4) * (d["binning"] >> 4) * d["scale_m"]
+        if not dd or not op:
+            return trap()
+        active = (args.extra_columns + ((d["woi"][0] << 4) // dd)) & 0xFFFF
+        x = ((((op // c["limit"]) * 0x66) & M32) // 1000 * active) & M32
+        x = ((x // 100) * (vt // op)) & M32
+        if x & 1:
+            x += 1
+        x = min(x, max_ll)
+        if ll < x:
+            ll = x
+            c["flags"] |= CF_LL_STRETCHED
+    mhz = vt // 1000
+    if not mhz:
+        return trap()
+    fblank = min_fblank
+    if ((min_fblank * ll) & M32) // mhz < c["blank_us"]:
+        # client limit (model ID 0x0298 is not 0x21AC/0x022F): descriptor +0x9C = sensor info +0x16A [V]
+        if not ll:
+            return trap()
+        fblank = (args.extra_rows + ((mhz * c["blank_us"]) & M32) // ll + 1) & 0xFFFF
+        c["flags"] |= CF_CLIENT_BLANK
+    cc = ((d["subsample"] & 0xF) * (d["binning"] & 0xF)) & 0xFF
+    if not cc:
+        return trap()
+    minf = (d["woi"][1] // cc + fblank) & 0xFFFF
+    minf = max(minf, min_fll)
+    c["min_fll"] = minf
+    if not wanted or not ll:
+        return trap()
+    t1 = ((vt * 1000) & M32) // wanted
+    req = ((t1 * 100) & M32) // ll
+    c["req_fll"] = req
+    if req < minf:
+        fll = minf
+        c["flags"] |= CF_FASTEST
+    elif req > max_fll:
+        c["flags"] |= CF_MAX_FLL
+        ll = max_ll
+        if not ll:
+            return trap()
+        req = ((t1 * 100) & M32) // ll
+        if req > max_fll:
+            fll = max_fll
+            c["flags"] |= CF_FLL_CLAMPED
+        else:
+            fll = req
+    else:
+        fll = req
+    fll &= 0xFFFF
+    if minf < fll:
+        if not minf:
+            return trap()
+        x = ((t1 * 100) & M32) // minf
+        c["max_llpck"] = (x if x <= max_ll else max_ll) & 0xFFFF
+    else:
+        c["max_llpck"] = d["line_length"]
+    if not fll or not vt // 100 or not op // 100:
+        return trap()
+    fps = ((((((vt * 1000) & M32) // fll) * 100) & M32) // ll) & 0xFFFF
+    op_ll = (((ll * (op // 100)) & M32) // (vt // 100)) & 0xFFFF
+    c.update(ll=ll, fll=fll, fps=fps, op_ll=op_ll, line_ns=((op_ll * 10000) & M32) // (op // 100))
+    code, bpp = FMT_CODE[d["fmt"]]
+    if not fps or not args.op_lanes or not bpp:
+        return trap()
+    c["frame_interval"] = 100000000 // fps
+    c["vt_hz"], c["op_hz"] = (vt * 1000) & M32, (op * 1000) & M32
+    bits = 8 if code in (1, 7) else 6 if code == 4 else 10
+    c["ddr_hz"] = ((((op * bits) & M32) // args.op_lanes >> 1) * 1000) & M32
+    if not c["ddr_hz"]:
+        return trap()
+    # (int)(((4e9 / DDR + 100) * 2e8) / 1e9 + 0.5) in double, as ConfigResolution computes it [V]
+    c["settle"] = int(((4e9 / c["ddr_hz"] + 100.0) * 2e8) / 1e9 + 0.5)
+    c["channel_pps"] = ((c["ddr_hz"] // bpp) * args.op_lanes * 2) & M32
+    d["line_ns"] = c["line_ns"]
+    return c
 
 
 def opname(ops):
@@ -281,6 +546,15 @@ def main():
     ap.add_argument("--min-fblank", type=int, default=86, help="sensor 0x114A [HW]")
     ap.add_argument("--bin-min-fll", type=int, default=234, help="sensor 0x1700 [HW]")
     ap.add_argument("--bin-min-fblank", type=int, default=86, help="= sensor 0x114A (W10M copy) [HW]")
+    # [HW] v0.5.4a Detection 2026-12-02: 0x1142 = 65535, 0x1146 = 32752, 0x1702 = 65535, 0x1706 = 32752
+    ap.add_argument("--max-fll", type=int, default=65535, help="sensor 0x1142 [HW] (configure only)")
+    ap.add_argument("--max-ll", type=int, default=32752, help="sensor 0x1146 [HW] (configure only)")
+    ap.add_argument("--bin-max-fll", type=int, default=65535, help="sensor 0x1702 [HW] (configure only)")
+    ap.add_argument("--bin-max-ll", type=int, default=32752, help="sensor 0x1706 [HW] (configure only)")
+    ap.add_argument("--extra-columns", type=int, default=0,
+                    help="sensor info +0x168 frame-format extra columns (0 on the phone [HW], configure only)")
+    ap.add_argument("--extra-rows", type=int, default=4,
+                    help="sensor info +0x16A frame-format extra rows (4 on the phone [HW], configure only)")
     args = ap.parse_args()
     rows = build(args)
     pub, order = wrapper(rows, args)
@@ -296,7 +570,8 @@ def main():
               f"{d.get('wrapper', '-')} |")
     print()
     print("FindSensorMode search order (ctx+0x2b3b8):", ", ".join(
-        f"w{d['wrapper']}(DCC {d['dcc_mode']} {d['woi'][0]}x{d['woi'][1]} a{d['aspect']})" for d in order))
+        f"w{d['wrapper']}(DCC {d['dcc_mode']} {d['woi'][0]}x{d['woi'][1]} a{d['aspect']} z{d['zoom']:.4f})"
+        for d in order))
     print("PLL per mode:")
     for d in rows:
         print(f"  DCC {d['dcc_mode']:2}: {d['pll']} 3123={d['stats_3123']} dcc_fll={d['dcc_fll']} scale_m={d['scale_m']}")
@@ -318,10 +593,19 @@ def main():
         ("video 3840x2160 @24", 3840, 2160, 4, 41666),
     ]
     for label, w, h, op, iv in reqs:
-        d, note = find_sensor_mode(order, w, h, op, iv, hq_supported=hq)
+        d, note, _ = find_sensor_mode(order, w, h, op, iv, hq_supported=hq)
         res = (f"w{d['wrapper']} = DCC mode {d['dcc_mode']} {d['out'][0]}x{d['out'][1]} {d['fmt_name']} "
                f"{d['fps100'] / 100:.2f} fps max") if d else "-"
         print(f"  {label:44} -> {res} {note}")
+        if d:
+            c = configure(d, args, op, iv)
+            if c["status"] == CFG_OK:
+                print(f"      configure: usage {c['usage']} limit {c['limit']} MHz wanted {c['wanted']} -> "
+                      f"0x0342 {c['ll']} 0x0340 {c['fll']} fps x100 {c['fps']} interval {c['frame_interval']} us "
+                      f"line {c['line_ns']} ns DDR {c['ddr_hz']} settle {c['settle']} rate {c['channel_pps']} "
+                      f"flags 0x{c['flags']:02X}")
+            else:
+                print(f"      configure: status {c['status']}")
 
 
 if __name__ == "__main__":

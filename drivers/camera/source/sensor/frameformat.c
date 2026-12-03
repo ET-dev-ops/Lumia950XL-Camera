@@ -358,11 +358,18 @@ LumiaFrameFormatRead(
  * W10M cmd 0x16 +0x00..+0x1C for the streamed mode (ConfigResolution FUN_00403a10 from the mode
  * entry built by FUN_00406b20 / FUN_00407bc8). The mode record copies sensor-info +0x00..+0x23 to
  * record +0x08, so record byte +0x10 = Info[0x08], ..., +0x23 = Info[0x1B].
+ * v0.5.4b: the mode values come from the caller (selected mode, or the fixed DCC 4 constants):
+ * output W/H (+0x880/+0x884), frame length (+0x88C + +0x894 = the configured frame length) and line
+ * length (+0x888 + +0x890 = the configured op line length, FUN_00407bc8).
  */
 _Use_decl_annotations_
 BOOLEAN
 LumiaFrameFormatWindow(
     PLUMIA_SENSOR_DEVICE_CONTEXT Context,
+    ULONG OutWidth,
+    ULONG OutHeight,
+    ULONG FrameLength,
+    ULONG LineLength,
     ULONG *Window
     )
 {
@@ -379,18 +386,18 @@ LumiaFrameFormatWindow(
     KeMemoryBarrier();             /* read Info after the flag */
     left = (ULONG)ff[0x08] + ff[0x18] + ff[0x10];                         /* mode +0x898 */
     top = (ULONG)ff[0x0A] + ff[0x1A] + ff[0x12];                          /* mode +0x89C */
-    width = LUMIA_DCC_MODE_WIDTH + ff[0x19] + ff[0x18] + ff[0x11] +
+    width = OutWidth + ff[0x19] + ff[0x18] + ff[0x11] +
         ff[0x10] + ff[0x09] + ff[0x08];                                   /* mode +0x888 */
-    height = LUMIA_DCC_MODE_HEIGHT + ff[0x1B] + ff[0x1A] + ff[0x13] +
+    height = OutHeight + ff[0x1B] + ff[0x1A] + ff[0x13] +
         ff[0x12] + ff[0x0B] + ff[0x0A];                                   /* mode +0x88C */
 
-    Window[0] = LUMIA_DCC_MODE_FRAME_LENGTH_LINES;    /* +0x00 = +0x88C + +0x894 (frame length) */
-    Window[1] = LUMIA_DCC_MODE_LINE_LENGTH_PCK;       /* +0x04 = +0x888 + +0x890 (line length) */
+    Window[0] = FrameLength;                          /* +0x00 = +0x88C + +0x894 (frame length) */
+    Window[1] = LineLength;                           /* +0x04 = +0x888 + +0x890 (line length) */
     Window[2] = height;                               /* +0x08 linesPerFrame */
     Window[3] = width;                                /* +0x0C pixelsPerLine */
     Window[4] = top;                                  /* +0x10 first line */
     Window[5] = left;                                 /* +0x14 first pixel */
-    Window[6] = LUMIA_DCC_MODE_HEIGHT + top;          /* +0x18 end line (exclusive) */
-    Window[7] = LUMIA_DCC_MODE_WIDTH + left;          /* +0x1C end pixel (exclusive) */
+    Window[6] = OutHeight + top;                      /* +0x18 end line (exclusive) */
+    Window[7] = OutWidth + left;                      /* +0x1C end pixel (exclusive) */
     return TRUE;
 }

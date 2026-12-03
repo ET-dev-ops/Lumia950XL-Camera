@@ -93,6 +93,16 @@ Phase 0 output: an addendum to `SENSOR_MODE_SELECTION.md` with the request mappi
    - FindSensorMode (FUN_004049a4).
    - If the static-info read failed, fall back to today's fixed mode 4 and record it.
 3. **Parity test on the PC:** compile `modes.c` into a user-mode test and compare it with `dcc_mode_descriptors.py` on every mode and a grid of requests (sizes × op modes × intervals). It must match exactly before any phone test.
+
+**Steps 1–3 done 2026-12-03 (PC only; nothing installed, nothing tested on the phone):**
+- **Generator** (`drivers/camera/tools/gen_dcc_tables.py`): emits `g_LumiaDccBlock01…17` write bursts plus the `LUMIA_DCC_BLOCK` table (window, output size, CSI format, line length, link rate 0x0820, PLL dividers, binning/odd-inc, lane mode). It checks that 0x0822 (the link-rate fraction) is zero and that every required register is present. Block 18 (RAW14) is skipped, as in W10M. The header stays `DO NOT DISTRIBUTE` and lives only in `build/`.
+- **`modes.c` + `lumia_modes.h`** (new): ports the descriptor, frame timing, op-mode bits, zoom ratios (FUN_004068bc/FUN_00404de4), sort and FindSensorMode. W10M does this math in float32, so the driver carries an integer-only IEEE-754 single soft-float (round to nearest even; truncating conversion like `vcvt`). The linked `.sys` has no FPU instructions in the modes code (checked on the Debug and Release disassembly; the only FP hits are in the CRT and are the same as in v0.5.4a1).
+- **Model corrections found while porting `[V]`** (`SENSOR_MODE_SELECTION.md` §7, §7.1): the tie rule, the upscale branch (with zoom 0, only the first upscale candidate wins), the video op bits and the fallback; the derate is float32. Zoom ratio +0x8E8 is 1.0 for full-width windows and 2.0 for the 2672×1504 crops; it changes the 4K pick to DCC 13 (×1.437 upscale).
+- **Driver use:** the table is built once at boot detection, rear sensor only, right after the static-info read, from the limits read there. **It is not used for streaming yet:** DCC 4 stays fixed, and `stream.c`/`csi.c`/`avsprobe.c` do not call it (the verifier checks this). If the static-info read failed, the table is left empty and its status recorded. Interim settings `Raw10Only = TRUE` and `DpcmSupported = FALSE`, each labelled NOT W10M in the source. New Detection values: `ModeTableStatus`, `ModeTableCount`, `ModeTableHqVideo`, `ModeTableDcc`, `ModeTableOrder`, `ModeTableOps`, `ModeTableFps100`.
+- **Parity** (`drivers/camera/tests/pc/modes_parity.{c,py}`): the same `modes.c` compiled for x64 user mode (`/W4 /WX`) runs a script over 10 limit sets and 3 DCC variants (interim RAW10, full W10M, no DPCM). Output: **384,210 FindSensorMode requests plus 3,199 table, descriptor and zoom lines, identical to the Python model** (`cmp` equal), and **20,000,000 float32 div/mul/convert/compare checks** against the PC's hardware float, all equal. Four planted bugs (two in the tie rule, two in the soft-float) were each caught. `build-sensor.ps1` now runs the parity test before MSBuild and stops on a mismatch.
+- **Build:** ARM64 Debug and Release compile and link cleanly at `/W4 /WX` into `build/sensor-v054b-wip/` (not packaged; the 0.5.4.1 package is untouched). Release `.sys` SHA-256 `af09440c…5341dfe2`, Debug `04172c00…5195ad57`. `verify_sensor_package.py` gains `modes.c` rules (no hardware calls, no `float`/`double`, FUN_ provenance, the NOT W10M labels, the call site after the static read, no use from the stream path) and passes.
+- Not done: steps 4–10. No phone test, no telemetry readback, and the driver is not FUNCTIONAL.
+
 4. **Request handling** (per Phase 0, `SENSOR_MODE_SELECTION.md` §11.1–11.3):
    - On the 0x3C SET, run W10M ConfigResolution: FindSensorMode(op from the capture type, W/H +0x00/+0x04, interval +0x1C). Capture type 1 → preview (video if a video pin is enabled); **2 → still** (the snapshot SET sends it `[HW]`, `SENSOR_MODE_SELECTION.md` §11.8); 4/8/0x10 → still `[H]`.
    - **The still size in the SET is already limited by our own cmd 0x16 answer `[V]` (§11.8).** The AVS replaces a still record that is wider or taller than the live cmd 0x16 +0x2C/+0x30 with that size. So the request is at most the crop of the mode streaming at the snapshot (the preview mode). That is W10M-consistent, because W10M fills +0x2C/+0x30 with the selected mode's crop.
@@ -130,6 +140,56 @@ Phase 0 output: an addendum to `SENSOR_MODE_SELECTION.md` with the request mappi
     - the frame length written equals the descriptor value;
     - the DPCM exclusion is explicit and labelled.
 
+**Steps 4–10 done 2026-12-03 (PC only; nothing installed, NOT tested on the phone, NOT FUNCTIONAL):**
+- **Frame-rate configuration** (`LumiaModesConfigure` in `modes.c`): the W10M chain that runs after FindSensorMode, ported `[V]` (`SENSOR_MODE_SELECTION.md` §11.9):
+  - usage and pixel-rate limit by op mode (FUN_0040ae9c);
+  - the frame-rate request (FUN_00407544);
+  - the limit set and line length (FUN_0040c5b0);
+  - the pixel-rate stretch, client blanking and frame length (FUN_004128cc);
+  - the feedback: frame interval, DDR clock, line time (FUN_00407bc8);
+  - ConfigResolution's settle count and channel rate (FUN_00403a10).
+  - The mode's line time carries over from one configuration to the next, as in W10M. The limits come from the static-info read (0x1142/0x1146/0x1702/0x1706) and the frame-format extra columns/rows (0 and 4 on the phone `[HW]`, `ModeTableLimits`; first written here as "both 0", corrected after the phone test).
+- **Request handling (step 4):**
+  - The 0x3C SET runs FindSensorMode (zoom 0) and the configuration under `AvsLock`. Capture type 1 → preview; 2/4/8/0x10 → still. Any other type, or an empty table, drops the selection.
+  - W or H 0: answer 0, keep the current selection and mark the request pending. The next cmd 0x0E with W and H non-zero completes it (its W/H/interval, the SET's op), but only while the sensor is stopped (NOT W10M). A stream is never stopped from cmd 0x0E.
+  - FindSensorMode or the configuration fails: answer 0 and drop the selection, so the stream and the answers fall back to v0.5.4a1's fixed mode 4 (NOT W10M).
+  - A selecting SET while streaming stops the stream, at PASSIVE, outside the spin lock. W10M stops only when the output size changes, so the same-size case is NOT W10M. The snapshot flow seen so far sends cmd 0x03 before its SET `[HW]`, so this is a safety net; that the AVS then restarts with cmd 0x02 is `[H]`.
+  - cmd 0x00 open rebuilds the table and clears the selection. W10M's open runs the library init FUN_00402e0c → FUN_00408f64, which rebuilds the mode table `[V]`.
+- **Stream start (step 5):** the selected mode's generated DCC block, then 0x0101, then **0x0342 line length and 0x0340 frame length** (16-bit, before stream-on), then read back 0x0340/0x0342/0x0202. Without a selection it is exactly v0.5.4a1: `g_LumiaDccMode` (identical to DCC block 4, checked) and no length write.
+- **CSI (step 6):** the settle count is the mode's (W10M formula on DDR = op clock × bits / lanes / 2). It is 21 for every interim mode (DDR 576 and 595.2 MHz), the same as v0.5.0. Lanes and data type are unchanged.
+- **Answers (step 7)** come from the selection, else from the v0.5.4a1 constants:
+  - 0x11: rate (link rate / bpp; the MSM8994 derate is still not applied, NOT W10M as in v0.4.17) and output size;
+  - 0x15: interval = the request interval (W10M +0x8D0 = +0x8D8; NOT W10M: the configured interval when the request is 0), vt and op clocks;
+  - 0x16: window (output size, frame length, op line length) and tail (output, sensor window, window/output ratios), from the SET onwards;
+  - 0x0E: frame length, op line length, output size, ratios, vt clock, interval.
+  - **0x1C is unchanged** (the W10M summary values stay behind the planned switch), and so is 0x14.
+- **Telemetry (step 9), under Detection:**
+  - `ModeSelected`, `ModeSelectedDcc`;
+  - `ModeCounts`: selects, switches, Find/configure failures, unmapped types, no table, pending, pending resolved, pending while streaming, stream stops for a SET, last configure status;
+  - `ModeRequest`, `ModeResult`, `ModeConfig` (the full configuration), `ModeTableLimits`;
+  - per stream start: `SessionDccMode`, `SessionModeSelected`, `SessionSettleCount`, `SessionLineLengthWritten`/`SessionFrameLengthWritten`, the 0x0342/0x0340/0x0202 read-backs.
+- **Verifier (step 10), PASS:**
+  - the settle from the mode; the block choice, the 0x0342/0x0340 order and the fixed-mode fallback; DCC block 4 equals the fixed table;
+  - mode selection only in `avsprobe.c`, and only under `AvsLock` (checked at every call site, and shown to catch a removed lock);
+  - the capture-type mapping; the stop for a SET; cmd 0x0E never starts or stops a stream; the open rebuild;
+  - the per-mode answers with their fallback constants, and the NOT W10M labels.
+  - The existing write rules still hold (sensor writes only in the session start, through the stream write helper).
+- **Parity:** extended with the configuration. **1,330,919 commands: 418,335 FindSensorMode requests (177,394 found) and 912,375 configurations (593,662 OK), identical to `dcc_mode_descriptors.py`.** Every result flag is exercised, including the pixel-rate stretch and client blanking.
+- **Build:** ARM64 Debug and Release compile cleanly at `/W4 /WX` into `build/sensor-v054b-wip/` (not packaged; the 0.5.4.1 package is untouched). No FPU instruction outside the CRT routines, as before. SHA-256 in §9.
+- **Expected on the phone `[H]`** (the model with the interim set and the phone's limits; requests as in §6):
+
+  | Request | DCC | Output | 0x0342 / 0x0340 | fps | DDR MHz / settle | 0x11 rate |
+  |---|---|---|---|---|---|---|
+  | Preview 2560×1440 @30 | 4 | 2672×1504 | 6024 / 2549 | 30.00 | 576 / 21 | 460.8 M |
+  | Preview 1440×1080 @30 | 5 | 2496×1872 | 6024 / 2549 | 30.00 | 576 / 21 | 460.8 M |
+  | Still 4160×3120 (4:3 preview) | 3 | 4992×3744 | 6024 / 3831 | 20.63 | 595.2 / 21 | 476.16 M |
+  | Still 4192×2358, 5344×3008, **1920×1080** | 2 | 5344×3008 | 6024 / 3094 | 25.54 | 595.2 / 21 | 476.16 M |
+  | Video 1080p30 | 6 (HQ) | 2672×1504 | 6024 / 2549 | 30.00 | 576 / 21 | 460.8 M |
+  | Video 1080p60 | none (fixed mode 4) | | | | | |
+
+  - **A 1920×1080 photo now selects DCC 2 (full resolution), where v0.5.4a1 used the binned DCC 4.** That is the W10M pick, but full-res RAW10 through the ARM64 ISP is untested (§7). It is the first thing to check in test 2.
+- Not done: the 0x1C switch, DPCM (Phase 2), AEC. No phone test, so nothing here is `[HW]`.
+
 ## 5. Phase 2: DPCM modes (the exact W10M set)
 
 - Program the CSID for DPCM 10→8, following W10M's CSID decode-format setup (FUN_0041ddd4 family). Also needed: the AVS/VFE format and CAMIF settings for a DPCM stream.
@@ -163,6 +223,22 @@ Phase 0 output: an addendum to `SENSOR_MODE_SELECTION.md` with the request mappi
 3. **Back to preview after a photo:** the mode switches back, the stream restarts, and nothing hangs.
 4. Check for event 41/1001/6008 and minidumps after each run. Keep logs in `testing/logs/camtrace-<date>-v054b/`.
 
+**Result 2026-12-03 `[HW]`** (v0.5.4b = 0.5.4.2 Release, user approved: upload, install `oem214.inf`, armed reboot, tests; logs `testing/logs/camtrace-2026-12-03-v054b/`, telemetry decoded with `drivers/camera/tools/decode_mode_telemetry.py`):
+- **Install and boot:** bound `.sys` hash `9DF29CD1…` matches the package; arm consumed; no event 41/1001/6008, no new dump (also checked after all tests). Table built at detection: 7 modes, HQ video on. The phone's frame-format extra rows are **4** (not 0 as assumed); the expected values do not change.
+- **Test 1, preview 2560×1440: PASS.** The 0x3C SET came as 0×0 (type 1, 33,333 µs) and stayed pending; the next 0x0E (2560×1440) completed it while stopped. FindSensorMode → **DCC 4**; the configuration equals the model (fll 2549, ll 6024, 30.00 fps, line time 13,072 ns, DDR 576 MHz, settle 21). Stream start wrote **0x0342 = 6024, 0x0340 = 2549, both read back equal**; frame counter advances; CAMIF window {2549, 6024, 1504, 2672}. **Frame gaps: median 33.3 ms (30 fps), was 53.7 ms (18.6 fps).** App-level average 12.1 fps because of one 3.8 s gap, which v0.5.4a had too (4.0 s), so not a driver change. Image: real scene, same quality as before (no AF, fixed exposure, colour cast).
+- **Test 2, photos: all PASS**, each with preview resuming afterwards (test 3):
+
+  | Request | Preview CAMIF | Snapshot CAMIF (ISP trace) | Main scaler | Result |
+  |---|---|---|---|---|
+  | 16:9 4192×2358, preview 2560×1440 | 2672×1504 (DCC 4) | **5344×3008 (DCC 2)** | → 4192×2358 | JPEG 1.32 MB in 1.68 s |
+  | 4:3 4160×3120, preview 1440×1080 | 2496×1872 (DCC 5) | **4992×3744 (DCC 3)** | → 4160×3120 | JPEG 1.03 MB in 1.56 s |
+  | 1920×1080, preview 2560×1440 | 2672×1504 (DCC 4) | **5344×3008 (DCC 2)** | → 1920×1080 | JPEG 163 KB in 1.04 s |
+
+  - 4160×3120 failed under v0.5.4a1 (2× upscale from the binned mode); it now comes from DCC 3 with a downscale. Every pick is the W10M pick (§4 interim table). **Full-resolution RAW10 through the ARM64 ISP works** (the §7 risk).
+  - Telemetry after all runs: 10 selections, 10 mode switches, 10 stream starts; no failed search or configuration, no unmapped type, no stop for a SET, no request pending while streaming; 4 pending SETs, all completed by 0x0E.
+  - ISP trace error/failure lines are the same as the v0.5.4a1 baseline (focal length, focus bracketing, tuning cache, EXIF tags); no overflow or violation.
+- Not covered: video recording modes (1080p30 HQ DCC 6, the 0x1C list), the Camera app, and image quality (AEC/AF are separate work). The driver is not marked FUNCTIONAL: preview and the three photo paths work, but W10M parity still needs AEC, AF, flash, DPCM/video modes and the front camera.
+
 ## 7. Risks `[H]`
 
 - **The ARM64 request does not always carry the size** (preview sent 0×0 because no pin was enabled yet at Configure). Phase 0 found the size in the later cmd 0x0E requests. Using them is an ARM64 adaptation and is labelled.
@@ -189,6 +265,8 @@ Phase 0 output: an addendum to `SENSOR_MODE_SELECTION.md` with the request mappi
     - A size given explicitly that the reader source does not offer now fails the run and logs the offered sizes, instead of silently keeping another format.
     - All preview formats are logged, and a photo/preview aspect mismatch is noted in the log.
     - SHA-256 `b7978b25…f8ffe216`. Upload it with the next phone test.
-4. Phase 1 build plus the PC parity test.
-5. Phone tests (approval).
+4. Phase 1 build plus the PC parity test. **Steps 1–3 done 2026-12-03 (PC only, §4):** generator blocks 1–17, `modes.c`, exact parity (384,210 requests + 20M float32 checks), ARM64 build clean, verifier extended. The table is built at detection but does not drive streaming yet.
+   **Steps 4–10 done 2026-12-03 (PC only, §4):** frame-rate configuration ported (912,375 configurations identical to the model); the 0x3C SET picks and configures the mode; stream start writes the selected block and 0x0342/0x0340; per-mode settle and answers; telemetry; verifier PASS. ARM64 Debug and Release build cleanly into `build/sensor-v054b-wip/` (not packaged): Release `.sys` SHA-256 `767B35EC…6886A22C`, Debug `A575CB19…457B9A07` (unsigned WIP outputs).
+   **Packaged and test-signed 2026-12-03 (user approved) as DriverVer 12/03/2026 0.5.4.2** (`drivers/camera/packages/Lumia950XLSensor-Stage2-{Debug,Release}-ARM64`; parity, import allowlist, Inf2Cat, signing and verifier all pass in `build-sensor.ps1`). Signed Release `.sys` SHA-256 `9DF29CD1…6D1BF161` (252,512 bytes), Debug `0D9DD8BA…6CFCF7D1`. The installed 0.5.4.1 packages are kept in `drivers/camera/build/package-archive/v0.5.4.1/` for rollback. Not installed. Next: the §6 phone tests (install, armed reboot, tests 1–3; each needs approval).
+5. Phone tests (approval). **Done 2026-12-03 `[HW]`** (§6 result): preview DCC 4/5 at 30 fps with 0x0340 2549 written and read back; photos 4192×2358 (DCC 2), 4160×3120 (DCC 3) and 1920×1080 (DCC 2) pass; preview resumes; no crash.
 6. Phase 2.

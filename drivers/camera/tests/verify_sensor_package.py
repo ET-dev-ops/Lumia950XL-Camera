@@ -20,6 +20,26 @@ def _body(text, signature):
     return text[start:text.index("\n}\n", start)]
 
 
+def _enclosing_function(code, pos):
+    """Name and text (up to pos) of the function that contains pos; functions start at column 0."""
+    chunk = code[code.rfind("\n}\n", 0, pos) + 3:pos]
+    names = re.findall(r"^([A-Za-z_]\w*)\(\n", chunk, flags=re.M)
+    return (names[-1] if names else ""), chunk
+
+
+def _under_avs_lock(code, pattern):
+    """Every call matching pattern is in a *Locked helper or after an AvsLock acquire with no release."""
+    calls = list(re.finditer(pattern, code))
+    for m in calls:
+        name, chunk = _enclosing_function(code, m.start())
+        if name.endswith("Locked"):
+            continue
+        acq = [x.start() for x in re.finditer(r"WdfSpinLockAcquire\([cC]ontext->AvsLock\)", chunk)]
+        rel = [x.start() for x in re.finditer(r"WdfSpinLockRelease\([cC]ontext->AvsLock\)", chunk)]
+        assert acq and acq[-1] > (rel[-1] if rel else -1), f"{m.group(0)} outside AvsLock in {name}"
+    return len(calls)
+
+
 def verify_csi_v050(sources):
     """v0.5.0: CSID0/CSIPHY0 writes exactly as CSI_RECEIVER_REGISTER_SPEC.md (W10M FUN_0041ddd4,
     FUN_0041e8b4, FUN_0041ee08, FUN_0041ed44), only through LumiaCsiW, only from the gated session."""
@@ -49,11 +69,15 @@ def verify_csi_v050(sources):
         ("phy", "0x068", "g_LumiaCsiphyLaneFlags[0]"), ("phy", "0x0A8", "g_LumiaCsiphyLaneFlags[1]"),
         ("phy", "0x0E8", "g_LumiaCsiphyLaneFlags[2]"), ("phy", "0x128", "g_LumiaCsiphyLaneFlags[3]"),
         ("loop",), ("phy", "base + 0x00", "0u"), ("phy", "base + 0x04", "0x3Fu"),
-        ("phy", "base + 0x08", "LUMIA_CSI_SETTLE"), ("phy", "base + 0x0C", "0xFFu"),
+        ("phy", "base + 0x08", "settle"), ("phy", "base + 0x0C", "0xFFu"),
         ("phy", "base + 0x10", "0x22u"),
         ("phy", "0x144", "LUMIA_CSIPHY_LANE_EN"), ("phy", "0x1EC", "1u"),
         ("loop",), ("phy", "group * 0x40u + 0x1C", "0x17u")]
     assert seq == expected, f"CSI start sequence differs from the spec: {seq}"
+    # v0.5.4b: the settle count is the selected mode's (LumiaModesConfigure, W10M ConfigResolution
+    # formula); 0 = the fixed v0.5.0 value. Lanes, data type and lane flags stay fixed.
+    assert "ULONG settle = SettleCount != 0 ? SettleCount : LUMIA_CSI_SETTLE;" in start
+    assert start.rstrip().endswith("return settle;"), "LumiaCsiStart must return the settle it wrote"
     assert "for (offset = 0x24; offset <= 0x5C; offset += 4)" in start
     assert start.count("for (group = 0; group < 5; ++group)") == 2
     post = _body(csi, "LumiaCsiPostStart(\n    PLUMIA_SENSOR_DEVICE_CONTEXT Context")
@@ -77,16 +101,46 @@ def verify_csi_v050(sources):
     stream = sources["stream.c"]
     s = _body(stream, "LumiaSensorSessionStreamStart(\n    PLUMIA_SENSOR_DEVICE_CONTEXT Context")
     order = [s.index(x) for x in ("LumiaStreamGate(Context) != 0", "if (!Configured)", "Context->CsidBase == NULL",
-                                  "g_LumiaDccIdle", "LumiaCsiStart(Context);", "g_LumiaDccMode",
+                                  "g_LumiaDccIdle", "LumiaCsiStart(Context, block != NULL ? Mode->SettleCount : 0);",
+                                  "LumiaStreamApplyTable(Context, LUMIA_TABLE_MODE, modeWrites, modeCount)",
                                   "0x0100, 1, &one", "0x0138, 1, &one", "LumiaCsiPostStart(Context);")]
     assert order == sorted(order), "session start order differs from W10M (gate, IDLE, CSI, mode, unpause, post)"
     assert s.index("if (Context->SessionGate != LUMIA_SESSION_GATE_OK)") < s.index("g_LumiaDccIdle")
+    # v0.5.4b (V054B_MODE_SWITCH_PLAN.md section 4 steps 5-6): the selected mode's generated DCC block
+    # (LumiaModesDccBlock) and update_configs 0x0342 line length then 0x0340 frame length (FUN_00411064),
+    # after 0x0101 and before stream-on; without a valid selection exactly the v0.5.4a1 fixed mode 4
+    # (g_LumiaDccMode, no length write).
+    sel = s.index("block = LumiaModesDccBlock(Mode->DccMode);")
+    assert s.index("if (Context->SessionGate != LUMIA_SESSION_GATE_OK)") < sel < s.index("g_LumiaDccIdle")
+    for needle in ("if (Mode != NULL && Mode->Status == LUMIA_CONFIG_OK) {",
+                   "Mode->LineLength != 0 && Mode->LineLength <= 0xFFFFu &&",
+                   "Mode->FrameLength != 0 && Mode->FrameLength <= 0xFFFFu) {",
+                   "const LUMIA_DCC_WRITE *modeWrites = g_LumiaDccMode;",
+                   "ULONG modeCount = (ULONG)LUMIA_DCC_MODE_COUNT;",
+                   "    } else {\n        block = NULL;\n        Context->SessionDccMode = LUMIA_DCC_MODE_NUMBER;",
+                   "lineLength[0] = (UCHAR)(Mode->LineLength >> 8);", "lineLength[1] = (UCHAR)Mode->LineLength;",
+                   "frameLength[0] = (UCHAR)(Mode->FrameLength >> 8);", "frameLength[1] = (UCHAR)Mode->FrameLength;"):
+        assert needle in s, f"session start mode selection changed ({needle})"
+    ll_write = "LumiaStreamWrite(Context, LUMIA_TABLE_CTRL, 6, 0x0342, 2, lineLength)"
+    fl_write = "LumiaStreamWrite(Context, LUMIA_TABLE_CTRL, 7, 0x0340, 2, frameLength)"
+    assert s.count(ll_write) == 1 and s.count(fl_write) == 1
+    gate = s.index("    if (block != NULL) {\n        UCHAR lineLength[2];")
+    assert s.index("0x0101, 1, &orientation") < gate < s.index(ll_write) < s.index(fl_write) \
+        < s.index("LumiaStreamRead16(Context, 0x0340)") < s.index("0x0100, 1, &one"), "0x0342/0x0340 order changed"
+    stream_code = re.sub(r"/\*.*?\*/", "", stream, flags=re.S)
+    assert re.findall(r"LumiaStreamWrite\([^;]*?(0x034[02])", stream_code, flags=re.S) == ["0x0342", "0x0340"], \
+        "0x0342/0x0340 are written only by the session start"
+    assert stream_code.count("LumiaModesDccBlock(") == 1
     e = _body(stream, "LumiaSensorSessionStreamStop(\n    PLUMIA_SENSOR_DEVICE_CONTEXT Context")
     assert e.index("LumiaSessionPause(Context);") < e.index("interval.QuadPart = -1000 * 10;") < e.index("LumiaCsiStop(Context);")
     pause = _body(stream, "LumiaSessionPause(\n    _Inout_ PLUMIA_SENSOR_DEVICE_CONTEXT Context")
     assert [m for m in re.findall(r"0x0[0-9A-F]{3}", pause)] == ["0x0138", "0x0106", "0x0100"]
     probe = sources["avsprobe.c"]
-    assert "status = LumiaSensorSessionStreamStart(context, configured);" in probe
+    assert "status = LumiaSensorSessionStreamStart(context, configured, selected ? &mode : NULL);" in probe
+    start02 = probe[probe.index("    case 0x02: {"):probe.index("    case 0x03:")]
+    assert start02.index("WdfSpinLockAcquire(context->AvsLock);") < start02.index("mode = context->ModeConfig;") \
+        < start02.index("WdfSpinLockRelease(context->AvsLock);") < start02.index("WdfWaitLockAcquire(context->SessionLock"), \
+        "cmd 0x02 must snapshot the selection under AvsLock before the session lock"
     close = probe[probe.index("} else if (Command == 0x01) {"):]
     close = close[:close.index("LumiaCsiMuxOnClose(context);")]
     assert close.index("LumiaSensorSessionStreamStop(context);") < close.index("LumiaSensorSessionPowerDown(context);")
@@ -487,27 +541,33 @@ def main(package_arg):
     assert rate == link * 1000000 // 10 and 0 < rate <= 600000000, "cmd 0x11 pixel rate inconsistent"
     dcc_generator = (project / "tools" / "gen_dcc_tables.py").read_text(encoding="utf-8")
     assert "disagrees with PLL rate" in dcc_generator and "above the VFE0 600 MHz P-state" in dcc_generator
-    assert "    case 0x11:\n        status = LumiaAvsChannelTable(In, InLen, Out, OutLen, &ret);" in probe
+    assert "    case 0x11:\n        status = LumiaAvsChannelTable(context, In, InLen, Out, OutLen, &ret);" in probe
     assert "    case 0x22:" not in probe, "0x22 must stay 0x14 like W10M"
     channel = probe[probe.index("LumiaAvsChannelTable(\n"):]
     channel = channel[:channel.index("\n}\n")]
     assert "In != NULL || InLen != 0 || entry == NULL || OutLen != LUMIA_AVS_CHANNEL_TABLE_SIZE" in channel
     assert "RtlZeroMemory(entry, LUMIA_AVS_CHANNEL_TABLE_SIZE);" in channel
-    for line in ("entry[0] = LUMIA_CSI_MUX_REAR_CSID;", "entry[2] = LUMIA_DCC_MODE_PIX_RATE_PPS;",
-                 "entry[3] = LUMIA_AVS_CHANNEL_TYPE_PIXEL;", "entry[5] = LUMIA_DCC_MODE_WIDTH;",
-                 "entry[6] = LUMIA_DCC_MODE_HEIGHT;"):
+    # v0.5.4b: rate (link rate / bpp, no derate - NOT W10M as in v0.4.17) and size of the selected mode,
+    # else the v0.5.4a1 fixed mode 4.
+    for line in ("entry[0] = LUMIA_CSI_MUX_REAR_CSID;",
+                 "entry[2] = selected ? config.ChannelRatePps : LUMIA_DCC_MODE_PIX_RATE_PPS;",
+                 "entry[3] = LUMIA_AVS_CHANNEL_TYPE_PIXEL;", "entry[5] = selected ? mode.OutWidth : LUMIA_DCC_MODE_WIDTH;",
+                 "entry[6] = selected ? mode.OutHeight : LUMIA_DCC_MODE_HEIGHT;"):
         assert line in channel, f"cmd 0x11 record field changed ({line})"
     assert not re.search(r"entry\[(9|[1-9]\d+)\]", channel), "cmd 0x11 must fill only entry 0"
     assert "#define LUMIA_AVS_CHANNEL_TABLE_SIZE  0x240u" in probe
-    for forbidden in ("REGISTER", "PlatformCommand", "Cci", "MmMapIoSpace", "Context"):
+    for forbidden in ("REGISTER", "PlatformCommand", "Cci", "MmMapIoSpace"):
         assert forbidden not in channel, f"0x11 reply must be canned ({forbidden})"
+    assert re.findall(r"\bContext\b", channel) == ["Context", "Context"] and \
+        "selected = LumiaAvsSelectedMode(Context, &mode, &config);" in channel, "0x11 reads only the selection"
     # v0.4.18: pixel csiDT = W10M 3; cmd 0x10 = {3, CSID}; cmd 0x17 = W10M {1,1,2,2}; cmd 0x16 =
     # W10M CAMIF window from the read-only SMIA++ frame format (frameformat.c).
     assert "entry[7] = LUMIA_AVS_CHANNEL_CSIDT_PIXEL;" in channel and "#define LUMIA_AVS_CHANNEL_CSIDT_PIXEL 3u" in probe
     for case, call in (("0x10", "LumiaAvsSensorInterface(Out, OutLen, &ret);"),
                        ("0x16", "LumiaAvsGeometry(context, Out, OutLen, &ret);"),
                        ("0x17", "LumiaAvsSync(Out, OutLen, &ret);")):
-        block = probe[probe.index(f"    case {case}:"):]
+        dispatch = probe[probe.index("    switch (Command) {"):]   # v0.5.4b: capture-type switch has case 0x10
+        block = dispatch[dispatch.index(f"    case {case}:"):]
         block = block[:block.index("break;")]
         assert f"status = {call}" in block, f"cmd {case} handler changed"
     for macro in ("LUMIA_AVS_SENSOR_IF_SIZE      0x08", "LUMIA_AVS_SENSOR_IF_MIPI      3u",
@@ -523,7 +583,11 @@ def main(package_arg):
     geometry = probe[probe.index("LumiaAvsGeometry(\n"):]
     geometry = geometry[:geometry.index("\n}\n")]
     assert "LumiaAvsZeroReply(Out, OutLen, LUMIA_AVS_GEOMETRY_SIZE, Ret)" in geometry
-    assert "LumiaFrameFormatWindow(Context, window)" in geometry
+    win_sel = "haveWindow = LumiaFrameFormatWindow(Context, mode.OutWidth, mode.OutHeight, config.FrameLength,\n" \
+              "            config.OpLineLength, window);"
+    win_fix = "haveWindow = LumiaFrameFormatWindow(Context, LUMIA_DCC_MODE_WIDTH, LUMIA_DCC_MODE_HEIGHT,\n" \
+              "            LUMIA_DCC_MODE_FRAME_LENGTH_LINES, LUMIA_DCC_MODE_LINE_LENGTH_PCK, window);"
+    assert geometry.count(win_sel) == 1 and geometry.count(win_fix) == 1, "cmd 0x16 window sources changed"
     for forbidden in ("REGISTER", "PlatformCommand", "Cci", "MmMapIoSpace"):
         assert forbidden not in sif + sync + geometry, f"0x10/0x16/0x17 replies must be canned ({forbidden})"
     ff = sources["frameformat.c"]
@@ -535,8 +599,8 @@ def main(package_arg):
     for needle in ("LumiaFfRead(Context, SlaveAddress, 0x0041, 1, &subtype)",
                    "LumiaFfRead(Context, SlaveAddress, 0x0040, 1, &modelType)",
                    "(USHORT)((Index + 0x21) * 2)", "count == 4", "LumiaFfAdd(info, 0x18, count);                   /* W10M: +0x18 */",
-                   "Window[6] = LUMIA_DCC_MODE_HEIGHT + top;", "Window[7] = LUMIA_DCC_MODE_WIDTH + left;",
-                   "Window[0] = LUMIA_DCC_MODE_FRAME_LENGTH_LINES;", "Window[1] = LUMIA_DCC_MODE_LINE_LENGTH_PCK;"):
+                   "Window[6] = OutHeight + top;", "Window[7] = OutWidth + left;",
+                   "Window[0] = FrameLength;", "Window[1] = LineLength;"):
         assert needle in ff, f"frame-format port changed ({needle})"
     assert "LumiaFrameFormatRead(Context, Context->Identity.ScanAddress);" in sensor
     assert "Context->Identity.Detected = TRUE;\n    /* v0.4.18" in sensor, "frame format must be read after detection"
@@ -571,7 +635,15 @@ def main(package_arg):
     # +0x10 = op_pix_clk (AEC PClk); +0x08 stays 0; filled only after the configured gate.
     assert rate15.count("fields[3] = LUMIA_DCC_MODE_VT_PIX_RATE_HZ;") == 1, "cmd 0x15 +0x0C must be vt_pix_clk"
     assert rate15.count("fields[4] = LUMIA_DCC_MODE_PIX_RATE_PPS;") == 1, "cmd 0x15 +0x10 must be op_pix_clk"
-    assert len(re.findall(r"fields\[\d\]\s*=", rate15)) == 4, "cmd 0x15 writes changed"
+    assert len(re.findall(r"fields\[\d\]\s*=", rate15)) == 8, "cmd 0x15 writes changed"
+    # v0.5.4b: selected mode = W10M +0x8D0 interval (the request; NOT W10M: the configured interval when
+    # the request is 0), vt_pix_clk, op_pix_clk; else the fixed mode 4 lines below.
+    sel15 = rate15[rate15.index("if (LumiaAvsSelectedMode(Context, &mode, &config)) {"):
+                   rate15.index("fields[0] = LUMIA_DCC_MODE_FRAME_INTERVAL_US;")]
+    assert re.findall(r"fields\[\d\] = [^;]+;", sel15) == [
+        "fields[0] = LumiaAvsModeInterval(&config);", "fields[1] = fields[0];", "fields[3] = config.VtHz;",
+        "fields[4] = config.OpHz;"], "selected 0x15 fields changed"
+    assert rate15.index("if (!configured) {\n        return") < rate15.index("if (LumiaAvsSelectedMode(")
     assert "#define LUMIA_DCC_MODE_PIX_RATE_PPS 460800000u" in dcc_text, "op_pix_clk changed"
     assert "#define LUMIA_DCC_MODE_VT_PIX_RATE_HZ 460687500u" in dcc_text, "vt_pix_clk changed"
     assert "#define LUMIA_AVS_OUTPUT_RATE_SIZE    0x14" in header_text
@@ -603,7 +675,14 @@ def main(package_arg):
     assert geometry.index("detection = (BOOLEAN)!Context->AvsSessionOpen;") < gated16
     assert geometry.count("RtlCopyMemory(") == 4, "cmd 0x16 copy sites changed"   # max still, tail, window x2
     assert gated16 < geometry.index("RtlCopyMemory((PUCHAR)Out + LUMIA_AVS_GEOMETRY_TAIL_OFFSET")
-    assert gated16 < geometry.index("LumiaFrameFormatWindow(Context, window)")
+    assert gated16 < geometry.index("LumiaFrameFormatWindow(Context,")
+    # v0.5.4b: with a selected mode the tail is that mode's (output, 0, sensor window, woi/out ratios, 0, 0).
+    assert gated16 < geometry.index("selected = LumiaAvsSelectedMode(Context, &mode, &config);")
+    tail_sel = geometry[geometry.index("if (selected) {"):geometry.index(win_sel)]
+    assert re.findall(r"tail\[(\d)\] = ([^;]+);", tail_sel) == [
+        ("0", "mode.OutWidth"), ("1", "mode.OutHeight"), ("2", "0"), ("3", "mode.WoiWidth"), ("4", "mode.WoiHeight"),
+        ("5", "LumiaModesRatioBits(mode.WoiWidth, mode.OutWidth)"),
+        ("6", "LumiaModesRatioBits(mode.WoiHeight, mode.OutHeight)"), ("7", "0"), ("8", "0")], "selected 0x16 tail changed"
     assert "#define LUMIA_AVS_GEOMETRY_MAX_STILL_OFFSET 0x2Cu" in probe
     ms = probe[probe.index("static const ULONG g_LumiaAvsGeometryMaxStill[] = {"):]
     ms = ms[:ms.index("};")]
@@ -666,16 +745,33 @@ def main(package_arg):
     futfn = probe[probe.index("LumiaAvsFutureResolution(\n"):]
     futfn = futfn[:futfn.index("\n}\n")]
     assert "InLen != LUMIA_AVS_FUTURE_RES_IN_SIZE || OutLen != LUMIA_AVS_FUTURE_RES_OUT_SIZE" in futfn
-    fut_copy = "    RtlCopyMemory(Out, g_LumiaAvsFutureResolution, LUMIA_AVS_FUTURE_RES_OUT_SIZE);\n"
-    assert futfn.count(fut_copy) == 1, "cmd 0x0E must copy the mode record exactly once, at function level"
+    # v0.5.4b: the record is the selected mode's, else the fixed mode 4 table above; never gated on the
+    # configured state (v0.5.2); a pending 0x3C SET is completed here only while the sensor is stopped.
+    fut_copy = "            RtlCopyMemory(Out, g_LumiaAvsFutureResolution, LUMIA_AVS_FUTURE_RES_OUT_SIZE);\n"
+    assert futfn.count(fut_copy) == 1, "cmd 0x0E must copy the fixed record exactly once"
+    assert "        if (!LumiaAvsSelectedMode(Context, &mode, &config)) {\n" + fut_copy + \
+        "            return LUMIA_AVS_STATUS_OK;\n        }\n" in futfn, "0x0E fixed record only without a selection"
     assert futfn.index("return LUMIA_AVS_STATUS_BAD_SIZE;") < futfn.index(fut_copy), "0x0E copy before the size check"
-    fut_tail = futfn[futfn.index(fut_copy):]
-    for gate in ("configured", "if (!", "return LUMIA_AVS_STATUS_OK;\n    }"):
-        assert gate not in futfn[:futfn.index(fut_copy)].split("BAD_SIZE;", 1)[-1], f"0x0E copy gated ({gate!r})"
-    assert "RtlCopyMemory(Context->AvsFutureResRequest, In, LUMIA_AVS_FUTURE_RES_IN_SIZE);" in fut_tail
-    assert "++Context->AvsFutureResBeforeSet;" in fut_tail and "++Context->AvsFutureResAfterSet;" in fut_tail
-    assert fut_tail.count("return ") == 1 and fut_tail.rstrip().endswith("return LUMIA_AVS_STATUS_OK;"), \
-        "0x0E must return OK after the copy (no early return)"
+    fut_body = futfn.split("return LUMIA_AVS_STATUS_BAD_SIZE;", 1)[1]
+    assert fut_body.count("AvsSensorConfigured") == 1 and \
+        "if (Context->AvsSensorConfigured) {\n            ++Context->AvsFutureResAfterSet;" in fut_body, \
+        "0x0E reads the configured state for telemetry only"
+    assert "RtlCopyMemory(Context->AvsFutureResRequest, In, LUMIA_AVS_FUTURE_RES_IN_SIZE);" in fut_body
+    assert "++Context->AvsFutureResBeforeSet;" in fut_body and "++Context->AvsFutureResAfterSet;" in fut_body
+    assert fut_body.count("return ") == 2 and fut_body.rstrip().endswith("return LUMIA_AVS_STATUS_OK;"), \
+        "0x0E returns OK after the fixed or the selected record"
+    assert fut_body.index("RtlZeroMemory(record, LUMIA_AVS_FUTURE_RES_OUT_SIZE);") < fut_body.index("record[2] =")
+    assert re.findall(r"record\[(\d+)\] = ([^;]+);", fut_body) == [
+        ("2", "config.FrameLength"), ("3", "config.OpLineLength"), ("4", "mode.OutWidth"), ("5", "mode.OutHeight"),
+        ("6", "LumiaModesRatioBits(mode.WoiWidth, mode.OutWidth)"),
+        ("7", "LumiaModesRatioBits(mode.WoiHeight, mode.OutHeight)"), ("8", "config.VtHz"),
+        ("9", "LumiaAvsModeInterval(&config)"), ("10", "record[9]")], "selected 0x0E record changed"
+    pend = fut_body[fut_body.index("if (Context->ModePending && request[0] != 0 && request[1] != 0) {"):
+                    fut_body.index("WdfSpinLockRelease(Context->AvsLock);")]
+    assert pend.index("if (streaming) {\n                ++Context->ModePendingWhileStreaming;") < \
+        pend.index("(void)LumiaAvsSelectModeLocked(Context, Context->ModePendingOpMode, request[0], request[1],\n"
+                   "                    request[4], FALSE);"), "0x0E completes a pending SET only while stopped"
+    assert "LumiaSensorSessionStream" not in futfn, "a stream is never started or stopped from cmd 0x0E"
     for forbidden in ("REGISTER", "PlatformCommand", "Cci", "MmMapIoSpace", "AvsFutureResGated", "AvsFutureResServed"):
         assert forbidden not in futfn, f"0x0E reply must be canned and ungated ({forbidden})"
     for name in ("AvsFutureResBeforeSet", "AvsFutureResAfterSet"):
@@ -691,7 +787,8 @@ def main(package_arg):
     start = start[:start.index("\n}\n")]
     orient = "LumiaStreamWrite(Context, LUMIA_TABLE_CTRL, 5, 0x0101, 1, &orientation)"
     assert start.count(orient) == 1, "0x0101 must be written exactly once per session start"
-    assert start.index("g_LumiaDccMode") < start.index(orient) < start.index("0x0100, 1, &one)"), \
+    assert start.index("LumiaStreamApplyTable(Context, LUMIA_TABLE_MODE, modeWrites, modeCount)") < \
+        start.index(orient) < start.index("0x0100, 1, &one)"), \
         "0x0101 must follow the mode block and precede stream-on"
     assert "UCHAR orientation = (UCHAR)(Context->ImageOrientation & 3u);" in start
     stream_code = re.sub(r"/\*.*?\*/", "", stream, flags=re.S)
@@ -760,6 +857,108 @@ def main(package_arg):
     for name in ("StaticInfoStatus", "StaticInfo1120", "StaticInfo1700", "DataFormat00C0", "VtLanes", "MinFll",
                  "MinFrameBlank", "BinMinFll", "BinMinLineBlank"):
         assert f'L"{name}"' in sensor, f"{name} not published under Detection"
+    # v0.5.4b Phase 1 mode table (modes.c, V054B_MODE_SWITCH_PLAN.md section 4 steps 1-3): pure
+    # computation, integer-only float32 (no FPU types), built at detection right after the static-info
+    # read, rear only, with the interim RAW10-only set labelled NOT W10M. Steps 4-10 use it for requests
+    # (rules after the Detection names below).
+    modes = sources["modes.c"]
+    for forbidden in ("LumiaSensorCciWrite", "LumiaSensorCciRead", "PlatformCommand", "WRITE_REGISTER",
+                      "READ_REGISTER", "MmMapIoSpace", "KeDelay", "ExAllocatePool", "WdfRegistry"):
+        assert forbidden not in modes, f"modes.c must be computation only ({forbidden})"
+    hook = modes.rindex("#ifdef LUMIA_MODES_USER_TEST\n/* PC test hook only")
+    modes_code = re.sub(r"/\*.*?\*/|//[^\n]*", "", modes[:hook], flags=re.S)
+    assert "LumiaModesTestF32" not in modes_code, "the float test hook must stay inside the user-test #ifdef"
+    assert not re.search(r"\b(float|double)\b", modes_code), "modes.c must not use FPU types in the driver build"
+    for fn in ("FUN_00411f7c", "FUN_004128cc", "FUN_00406b20", "FUN_00406a58", "FUN_004068bc", "FUN_004049a4",
+               "FUN_00404de4"):
+        assert fn in modes or fn in (project / "include" / "lumia_modes.h").read_text(encoding="ascii"), \
+            f"modes provenance {fn} missing"
+    build_fn = sensor[sensor.index("LumiaSensorBuildModeTable(\n    _Inout_ PLUMIA_SENSOR_DEVICE_CONTEXT Context"):]
+    build_fn = build_fn[:build_fn.index("\n}\n")]
+    assert "Context->Role != LumiaSensorRear || !Context->Identity.Detected" in build_fn
+    assert "!NT_SUCCESS(Context->StaticInfoStatus)" in build_fn, "mode table needs a complete static-info read"
+    assert "limits.Raw10Only = TRUE;        /* NOT W10M" in build_fn
+    assert "limits.DpcmSupported = FALSE;   /* NOT W10M" in build_fn
+    for forbidden in ("LumiaSensorCciWrite", "LumiaSensorCciRead", "PlatformCommand"):
+        assert forbidden not in build_fn, f"mode-table build must not access hardware ({forbidden})"
+    assert sensor.index("LumiaSensorReadStaticInfo(Context, Context->Identity.ScanAddress);") < \
+        sensor.index("LumiaSensorBuildModeTable(Context);")
+    for name in ("ModeTableStatus", "ModeTableCount", "ModeTableHqVideo", "ModeTableDcc", "ModeTableOrder",
+                 "ModeTableOps", "ModeTableFps100"):
+        assert f'L"{name}"' in sensor, f"{name} not published under Detection"
+    assert 'L"ModeTableLimits"' in sensor, "ModeTableLimits not published under Detection"
+    assert build_fn.index("limits.ExtraColumns = Context->FrameFormatSumColumns;") < \
+        build_fn.index("Context->ModeTableLimits = limits;") < build_fn.index("LumiaModesBuildFromDcc("), \
+        "configure limits (sensor info +0x168/+0x16A) must be saved before the build"
+    assert "if (Context->FrameFormatValid == 1 && NT_SUCCESS(Context->FrameFormatStatus)) {" in build_fn
+    # v0.5.4b Phase 1 steps 4-10 (V054B_MODE_SWITCH_PLAN.md section 4): the table answers requests.
+    # Selection only in avsprobe.c (W10M ConfigResolution) under AvsLock; stream.c takes only the selected
+    # DCC block and lengths, csi.c only the settle, frameformat.c only the sizes it is given.
+    for fn in ("FUN_0040ae9c", "FUN_00407544", "FUN_0040c5b0", "FUN_00407bc8", "FUN_00403a10"):
+        assert fn in modes, f"configure provenance {fn} missing"
+    for label in ("NOT W10M: the exposure clause", "NOT W10M: the derate is not applied",
+                  "c->Status = LUMIA_CONFIG_TRAP;   /* NOT W10M"):
+        assert label in modes, f"modes.c deviation label missing ({label})"
+    for name in ("stream.c", "csi.c", "frameformat.c"):
+        code = re.sub(r"/\*.*?\*/", "", sources[name], flags=re.S)
+        for forbidden in ("LumiaModesFind", "LumiaModesConfigure", "LumiaModesBuild", "LumiaModesSetCurrent",
+                          "ModeTable", "->ModeConfig", "->ModeSelected", "->ModePending"):
+            assert forbidden not in code, f"{name}: mode selection belongs to avsprobe.c ({forbidden})"
+    probe_code = re.sub(r"/\*.*?\*/", "", probe, flags=re.S)
+    sel_fn = _body(probe, "LumiaAvsSelectModeLocked(\n")
+    for call in ("LumiaModesFind(&Context->ModeTable, &Context->ModeRequest, &Context->ModeResult);",
+                 "LumiaModesConfigure(&Context->ModeTable, Context->ModeResult.Wrapper, OpMode, IntervalUs, FALSE, &config);",
+                 "LumiaModesSetCurrent(&Context->ModeTable, Context->ModeResult.Wrapper, Streaming);",
+                 "Context->ModeRequest.ZoomBits = LUMIA_F32_ZERO;", "Context->ModeSelected = TRUE;"):
+        assert sel_fn.count(call) == 1, f"mode selection changed ({call})"
+    for fn in ("LumiaModesFind(", "LumiaModesConfigure(", "LumiaModesSetCurrent(", "ModeSelected = TRUE;"):
+        assert probe_code.count(fn) == 1, f"avsprobe.c: {fn} outside LumiaAvsSelectModeLocked"
+    assert sel_fn.index("if (Context->ModeResult.Status != LUMIA_FIND_OK) {") < sel_fn.index("LumiaModesConfigure(")
+    assert sel_fn.index("if (config.Status != LUMIA_CONFIG_OK) {") < sel_fn.index("Context->ModeConfig = config;")
+    assert sel_fn.count("Context->ModeSelected = FALSE;\n        return FALSE;") == 2, \
+        "a failed Find/Configure must drop the selection (fixed mode 4 fallback)"
+    n_locked = _under_avs_lock(probe_code, r"\b(?:LumiaAvsSelectModeLocked|LumiaAvsConfigResolutionLocked|"
+                                           r"LumiaModesBuildFromDcc)\((?!\n)")
+    assert n_locked == 4, f"locked mode-selection call sites changed ({n_locked})"
+    cr_fn = _body(probe, "LumiaAvsConfigResolutionLocked(\n")
+    for needle in ("ULONG opMode = LumiaAvsOpModeFromCaptureType(request[2]);",
+                   "if (request[0] == 0 || request[1] == 0) {\n        Context->ModePending = TRUE;",
+                   "return LumiaAvsSelectModeLocked(Context, opMode, request[0], request[1], request[7], Streaming);"):
+        assert needle in cr_fn, f"cmd 0x3C ConfigResolution changed ({needle})"
+    assert cr_fn.index("Context->ModeTable.Count == 0") < cr_fn.index("if (opMode == 0) {") < \
+        cr_fn.index("request[0] == 0 || request[1] == 0")
+    cap = _body(probe, "LumiaAvsOpModeFromCaptureType(\n")
+    assert re.sub(r"\s+", " ", cap[cap.index("switch"):]).strip() == (
+        "switch (CaptureType) { case 1: return LUMIA_OPMODE_PREVIEW; case 2: case 4: case 8: case 0x10: "
+        "return LUMIA_OPMODE_STILL; default: return 0; }"), "capture type -> op mode mapping changed"
+    preview = _body(probe, "LumiaAvsPreviewRequest(\n")
+    set_branch = preview[preview.index("InLen == LUMIA_AVS_PREVIEW_REQ_SIZE"):]
+    order = [set_branch.index(x) for x in (
+        "WdfSpinLockAcquire(Context->AvsLock);", "selected = LumiaAvsConfigResolutionLocked(Context, streaming);",
+        "WdfSpinLockRelease(Context->AvsLock);", "if (selected && KeGetCurrentIrql() == PASSIVE_LEVEL) {",
+        "WdfWaitLockAcquire(Context->SessionLock, NULL);", "LumiaSensorSessionStreamStop(Context);",
+        "WdfWaitLockRelease(Context->SessionLock);")]
+    assert order == sorted(order), "a selecting 0x3C SET stops a running stream only outside AvsLock, at PASSIVE"
+    assert "LumiaSensorSessionStreamStart" not in preview, "the 0x3C SET never starts a stream"
+    assert "context->ModeSelected = FALSE;\n        context->ModePending = FALSE;" in open_hook
+    assert open_hook.index("if (NT_SUCCESS(context->ModeTableStatus)) {") < \
+        open_hook.index("(void)LumiaModesBuildFromDcc(&context->ModeTable, &limits);"), "cmd 0x00 open rebuilds the table"
+    for label in ("zoom 0.0f (cmd 0x3D)", "keep the current selection, and take W/H/interval from the next cmd 0x0E",
+                  "and the answers are the v0.5.4a1 fixed mode 4 again. NOT W10M.",
+                  "A 0 request would answer 0; NOT W10M", "ARM64 adaptation, NOT W10M (W10M ignores the request)."):
+        assert label in probe, f"avsprobe.c deviation label missing ({label})"
+    for name in ("ModeSelected", "ModeSelectedDcc", "ModeCounts", "ModeRequest", "ModeResult", "ModeConfig"):
+        assert f'L"{name}"' in probe, f"{name} not flushed to the registry"
+    for name in ("SessionDccMode", "SessionModeSelected", "SessionSettleCount", "SessionLineLengthWritten",
+                 "SessionFrameLengthWritten", "SessionLineLengthReadback", "SessionFrameLengthReadback",
+                 "SessionCoarseReadback"):
+        assert f'L"{name}"' in sources["csi.c"], f"{name} not flushed to the registry"
+    # The fallback is the selected path's block 4: the generated g_LumiaDccMode and g_LumiaDccBlock04 match.
+    def _dcc_array(name):
+        body = dcc_text[dcc_text.index(f"static const LUMIA_DCC_WRITE {name}[] = {{"):]
+        return body[body.index("{\n"):body.index("};")]
+    assert "#define LUMIA_DCC_MODE_NUMBER 4u" in dcc_text
+    assert _dcc_array("g_LumiaDccMode") == _dcc_array("g_LumiaDccBlock04"), "fixed mode 4 differs from DCC block 4"
     # v0.2.17.0 adds a READ-ONLY MMCC mclk register probe: MMIO may be mapped, but
     # the mapping must only be read (never written) and must be unmapped. No sensor
     # register writes and no camera-clock writes are performed.

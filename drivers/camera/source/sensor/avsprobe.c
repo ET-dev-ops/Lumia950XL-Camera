@@ -343,13 +343,167 @@ LumiaAvsChromatix(
 }
 
 /*
+ * v0.5.4b Phase 1 (V054B_MODE_SWITCH_PLAN.md section 4 steps 4-7, SENSOR_MODE_SELECTION.md 11.1-11.3,
+ * 11.8): W10M ConfigResolution (cmd 0x3D, FUN_00403a10) for the ARM64 cmd 0x3C SET.
+ *  - FindSensorMode (FUN_004049a4) with W/H +0x00/+0x04, op mode from the capture type +0x08 and the
+ *    max frame interval +0x1C; zoom 0.0f (cmd 0x3D); no minimum size (the ARM64 request ends at 0x28).
+ *    ctx+0x2E500 flags, ctx+0x74 and bSensorModeKeepStreaming are 0 [H: not set on this path].
+ *  - Then the frame-rate configuration (LumiaModesConfigure) and the current mode (zoom rebase while
+ *    not streaming, FUN_00404de4). The registers are written at the next cmd 0x02 (stream.c).
+ *  - The capture type is the ARM64 enum, not W10M's op mode: 1 -> preview (video-pin detection is a
+ *    follow-up [H]), 2 -> still [HW 11.8], 4 ZSL / 8 burst / 0x10 HDR -> still [H]. ARM64 adaptation.
+ *  - W or H 0 (no pin enabled yet): W10M answers 0xE; the ARM64 AVS treats that as fatal. Answer 0,
+ *    keep the current selection, and take W/H/interval from the next cmd 0x0E (op from this SET).
+ *    ARM64 adaptation, NOT W10M.
+ *  - FindSensorMode finds nothing: W10M answers 0xE; we answer 0 and drop the selection, so the stream
+ *    and the answers are the v0.5.4a1 fixed mode 4 again. NOT W10M.
+ * Caller holds AvsLock. Pure computation (modes.c).
+ */
+static
+ULONG
+LumiaAvsOpModeFromCaptureType(
+    _In_ ULONG CaptureType
+    )
+{
+    switch (CaptureType) {
+    case 1:
+        return LUMIA_OPMODE_PREVIEW;
+    case 2:
+    case 4:
+    case 8:
+    case 0x10:
+        return LUMIA_OPMODE_STILL;
+    default:
+        return 0;
+    }
+}
+
+static
+BOOLEAN
+LumiaAvsSelectModeLocked(
+    _Inout_ PLUMIA_SENSOR_DEVICE_CONTEXT Context,
+    _In_ ULONG OpMode,
+    _In_ ULONG Width,
+    _In_ ULONG Height,
+    _In_ ULONG IntervalUs,
+    _In_ BOOLEAN Streaming
+    )
+{
+    LUMIA_MODE_CONFIG config;
+
+    RtlZeroMemory(&Context->ModeRequest, sizeof(Context->ModeRequest));
+    Context->ModeRequest.OpMode = OpMode;
+    Context->ModeRequest.Width = Width;
+    Context->ModeRequest.Height = Height;
+    Context->ModeRequest.IntervalUs = IntervalUs;
+    Context->ModeRequest.ZoomBits = LUMIA_F32_ZERO;
+    LumiaModesFind(&Context->ModeTable, &Context->ModeRequest, &Context->ModeResult);
+    if (Context->ModeResult.Status != LUMIA_FIND_OK) {
+        ++Context->ModeFindFailCount;
+        Context->ModeSelected = FALSE;
+        return FALSE;
+    }
+    LumiaModesConfigure(&Context->ModeTable, Context->ModeResult.Wrapper, OpMode, IntervalUs, FALSE, &config);
+    Context->ModeConfigStatus = config.Status;
+    if (config.Status != LUMIA_CONFIG_OK) {
+        ++Context->ModeConfigFailCount;
+        Context->ModeSelected = FALSE;
+        return FALSE;
+    }
+    if (!Context->ModeSelected || Context->ModeConfig.DccMode != config.DccMode) {
+        ++Context->ModeSwitchCount;   /* "Sensor mode switch, mode %d => mode %d" */
+    }
+    Context->ModeConfig = config;
+    Context->ModeSelected = TRUE;
+    ++Context->ModeSelectCount;
+    /* [H] W10M checks its streaming flag (ctx+0x2E736) after the standby; we pass the state before. */
+    LumiaModesSetCurrent(&Context->ModeTable, Context->ModeResult.Wrapper, Streaming);
+    return TRUE;
+}
+
+static
+BOOLEAN
+LumiaAvsConfigResolutionLocked(
+    _Inout_ PLUMIA_SENSOR_DEVICE_CONTEXT Context,
+    _In_ BOOLEAN Streaming
+    )
+{
+    const ULONG *request = Context->Avs3CRequest;
+    ULONG opMode = LumiaAvsOpModeFromCaptureType(request[2]);
+
+    Context->ModeCaptureType = request[2];
+    Context->ModePending = FALSE;
+    if (Context->ModeTable.Count == 0) {
+        ++Context->ModeNoTableCount;
+        Context->ModeSelected = FALSE;
+        return FALSE;
+    }
+    if (opMode == 0) {
+        ++Context->ModeUnmappedCount;
+        Context->ModeSelected = FALSE;
+        return FALSE;
+    }
+    if (request[0] == 0 || request[1] == 0) {
+        Context->ModePending = TRUE;
+        Context->ModePendingOpMode = opMode;
+        ++Context->ModePendingCount;
+        return FALSE;
+    }
+    return LumiaAvsSelectModeLocked(Context, opMode, request[0], request[1], request[7], Streaming);
+}
+
+/* The selected mode's descriptor and configuration under AvsLock, or FALSE (v0.5.4a1 constants). */
+static
+BOOLEAN
+LumiaAvsSelectedMode(
+    _Inout_ PLUMIA_SENSOR_DEVICE_CONTEXT Context,
+    _Out_ LUMIA_MODE *Mode,
+    _Out_ LUMIA_MODE_CONFIG *Config
+    )
+{
+    const LUMIA_MODE *mode;
+    BOOLEAN selected = FALSE;
+
+    RtlZeroMemory(Mode, sizeof(*Mode));
+    RtlZeroMemory(Config, sizeof(*Config));
+    WdfSpinLockAcquire(Context->AvsLock);
+    if (Context->ModeSelected) {
+        mode = LumiaModesGet(&Context->ModeTable, Context->ModeConfig.Wrapper);
+        if (mode != NULL && mode->DccMode == Context->ModeConfig.DccMode && mode->OutWidth != 0 &&
+            mode->OutHeight != 0) {
+            *Mode = *mode;
+            *Config = Context->ModeConfig;
+            selected = TRUE;
+        }
+    }
+    WdfSpinLockRelease(Context->AvsLock);
+    return selected;
+}
+
+/* W10M frame interval answer (+0x8D0): ConfigResolution sets it to the request interval (+0x8D8)
+ * after SetSensorModeOffLine [V]. A 0 request would answer 0; NOT W10M: answer the configured
+ * frame interval instead (the frame-drop configurer divides by it). */
+static
+ULONG
+LumiaAvsModeInterval(
+    _In_ const LUMIA_MODE_CONFIG *Config
+    )
+{
+    return Config->IntervalUs != 0 ? Config->IntervalUs : Config->FrameIntervalUs;
+}
+
+/*
  * v0.4.16 sensor cmd 0x3C = the CPreviewConfigurer preview request
  * (reverse-engineering/reports/VIDEO_CONFIG_PREVIEW_CONFIGURER.md) [V]:
  *  - GET (In none, Out 0x28): sent once by the helper's Init (FUN_14003fa30). AVS disables the
  *    command ONLY if the reply is 0x14 and does not validate the bytes. Reply: 0x28 zero bytes.
  *  - SET (In 0x28, Out none): FUN_14003fa90, fatal for OnConfigureVideo if non-zero. The request is
- *    accepted and recorded; no hardware is touched (real mode programming comes later).
- * Canned data only. Anything else -> 0x0E.
+ *    accepted and recorded. v0.5.4b: ConfigResolution (above); no register is written here.
+ *    A selecting SET while the sensor streams stops it first. W10M stops (FUN_0040323c, SW_STANDBY(1))
+ *    only when the output size changes and otherwise keeps streaming (SW_STANDBY(2)); stopping for a
+ *    same-size SET too is NOT W10M. That the AVS then restarts with cmd 0x02 is [H]; the snapshot flow
+ *    seen so far sends cmd 0x03 before its SET [HW], so this path is a safety net (ModeStreamStopForSet).
+ * Anything else -> 0x0E.
  */
 static
 ULONG
@@ -370,6 +524,9 @@ LumiaAvsPreviewRequest(
         return LUMIA_AVS_STATUS_OK;
     }
     if (In != NULL && InLen == LUMIA_AVS_PREVIEW_REQ_SIZE && Out == NULL && OutLen == 0) {
+        BOOLEAN streaming = Context->SessionStreaming;   /* AVS commands are serialized */
+        BOOLEAN selected;
+
         WdfSpinLockAcquire(Context->AvsLock);
         RtlCopyMemory(Context->Avs3CRequest, In, LUMIA_AVS_PREVIEW_REQ_SIZE);
         ++Context->Avs3CSetCount;
@@ -378,7 +535,18 @@ LumiaAvsPreviewRequest(
             Context->AvsSensorConfigured = TRUE;
             ++Context->AvsConfiguredSets;
         }
+        selected = LumiaAvsConfigResolutionLocked(Context, streaming);
         WdfSpinLockRelease(Context->AvsLock);
+        if (selected && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            WdfWaitLockAcquire(Context->SessionLock, NULL);
+            if (Context->SessionStreaming) {
+                LumiaSensorSessionStreamStop(Context);
+                WdfSpinLockAcquire(Context->AvsLock);
+                ++Context->ModeStreamStopForSet;
+                WdfSpinLockRelease(Context->AvsLock);
+            }
+            WdfWaitLockRelease(Context->SessionLock);
+        }
         return LUMIA_AVS_STATUS_OK;
     }
     return LUMIA_AVS_STATUS_BAD_SIZE;
@@ -399,7 +567,10 @@ LumiaAvsPreviewRequest(
  *    RDI records (FUN_1400a2850, FUN_140093c00/d08). v0.4.18: csiDT = 3, the W10M channel-0
  *    decode value (mode entry +0x108 = 3, REAR_SENSOR_CSI_PROGRAMMING.md 8a); +0x10 stays 0 (W10M
  *    +0x110 = 0). +0x20 stereo = 0 (W10M). Entries 1..15 zero (type 0 = ignored).
- * Canned data only. Anything else -> 0x0E.
+ *  - v0.5.4b: rate and W/H of the selected mode (rate = (DDR / bpp) x lanes x 2 unscaled, as in
+ *    v0.4.17: the MSM8994 derate by (W + extra + 32) / op line length is NOT applied, NOT W10M);
+ *    the fixed mode 4 values without a selection.
+ * Anything else -> 0x0E.
  */
 #define LUMIA_AVS_CHANNEL_TABLE_SIZE  0x240u
 #define LUMIA_AVS_CHANNEL_ENTRY_ULONGS 9u
@@ -412,6 +583,7 @@ C_ASSERT(LUMIA_DCC_MODE_PIX_RATE_PPS != 0u && LUMIA_DCC_MODE_PIX_RATE_PPS <= 600
 static
 ULONG
 LumiaAvsChannelTable(
+    _Inout_ PLUMIA_SENSOR_DEVICE_CONTEXT Context,
     _In_reads_bytes_opt_(InLen) const VOID *In,
     _In_ ULONG InLen,
     _Out_writes_bytes_opt_(OutLen) PVOID Out,
@@ -420,19 +592,23 @@ LumiaAvsChannelTable(
     )
 {
     PULONG entry = (PULONG)Out;
+    LUMIA_MODE mode;
+    LUMIA_MODE_CONFIG config;
+    BOOLEAN selected;
 
     *Ret = 0;
     if (In != NULL || InLen != 0 || entry == NULL || OutLen != LUMIA_AVS_CHANNEL_TABLE_SIZE) {
         return LUMIA_AVS_STATUS_BAD_SIZE;
     }
+    selected = LumiaAvsSelectedMode(Context, &mode, &config);
     RtlZeroMemory(entry, LUMIA_AVS_CHANNEL_TABLE_SIZE);
     entry[0] = LUMIA_CSI_MUX_REAR_CSID;       /* +0x00 nCSIDIndex */
     entry[1] = 0;                             /* +0x04 nCID */
-    entry[2] = LUMIA_DCC_MODE_PIX_RATE_PPS;   /* +0x08 data rate, pixels/s -> VFE 0xB7 */
+    entry[2] = selected ? config.ChannelRatePps : LUMIA_DCC_MODE_PIX_RATE_PPS;   /* +0x08 -> VFE 0xB7 */
     entry[3] = LUMIA_AVS_CHANNEL_TYPE_PIXEL;  /* +0x0C type */
     entry[4] = 0;                             /* +0x10 rdiInterface (RDI only) */
-    entry[5] = LUMIA_DCC_MODE_WIDTH;          /* +0x14 W */
-    entry[6] = LUMIA_DCC_MODE_HEIGHT;         /* +0x18 H */
+    entry[5] = selected ? mode.OutWidth : LUMIA_DCC_MODE_WIDTH;     /* +0x14 W */
+    entry[6] = selected ? mode.OutHeight : LUMIA_DCC_MODE_HEIGHT;   /* +0x18 H */
     entry[7] = LUMIA_AVS_CHANNEL_CSIDT_PIXEL; /* +0x1C csiDT enum: W10M ch0 decode = 3 */
     entry[8] = 0;                             /* +0x20 stereoCamera */
     *Ret = LUMIA_AVS_CHANNEL_TABLE_SIZE;
@@ -481,6 +657,12 @@ LumiaAvsSensorInterface(
  * "wrong scale factor", ConfigureRolloff failed in v0.4.20) and FUN_14008e368 reads the float sensor
  * crop ratio (zoom; 0 = none) at +0x3C/+0x40 = W10M +0x44/+0x48 (literal 0). Static per mode, so
  * served even without a frame format.
+ * v0.5.4b: from the SET on (W10M fills these in ConfigResolution, before Configure VFE re-reads the
+ * output clamp) every field comes from the selected mode: window from its output size, frame length
+ * and op line length; output W/H; crop = the window of interest (+0x8D4/+0x8D6); scale = crop /
+ * output in float32 (handle+0x388/+0x38C). +0x3C/+0x40 stay 0 as tested since v0.4.21 (W10M would
+ * send the zoom ratios +0x8E0/+0x8E4, 1.0 for the current mode; NOT W10M). The fixed tail below
+ * without a selection.
  */
 #define LUMIA_AVS_GEOMETRY_TAIL_OFFSET 0x20u
 static const ULONG g_LumiaAvsGeometryTail[] = {
@@ -528,9 +710,12 @@ LumiaAvsGeometry(
 {
     ULONG window[LUMIA_AVS_GEOMETRY_WINDOW];
     ULONG status;
-
+    LUMIA_MODE mode;
+    LUMIA_MODE_CONFIG config;
     BOOLEAN configured;
     BOOLEAN detection;
+    BOOLEAN selected;
+    BOOLEAN haveWindow;
 
     C_ASSERT(sizeof(window) <= LUMIA_AVS_GEOMETRY_SIZE);
     status = LumiaAvsZeroReply(Out, OutLen, LUMIA_AVS_GEOMETRY_SIZE, Ret);
@@ -559,9 +744,29 @@ LumiaAvsGeometry(
         }
         return LUMIA_AVS_STATUS_OK;
     }
-    RtlCopyMemory((PUCHAR)Out + LUMIA_AVS_GEOMETRY_TAIL_OFFSET, g_LumiaAvsGeometryTail,
-        sizeof(g_LumiaAvsGeometryTail));
-    if (LumiaFrameFormatWindow(Context, window)) {
+    selected = LumiaAvsSelectedMode(Context, &mode, &config);
+    if (selected) {
+        PULONG tail = (PULONG)((PUCHAR)Out + LUMIA_AVS_GEOMETRY_TAIL_OFFSET);
+
+        tail[0] = mode.OutWidth;                                        /* +0x20 */
+        tail[1] = mode.OutHeight;                                       /* +0x24 */
+        tail[2] = 0;                                                    /* +0x28 */
+        tail[3] = mode.WoiWidth;                                        /* +0x2C */
+        tail[4] = mode.WoiHeight;                                       /* +0x30 */
+        tail[5] = LumiaModesRatioBits(mode.WoiWidth, mode.OutWidth);    /* +0x34 */
+        tail[6] = LumiaModesRatioBits(mode.WoiHeight, mode.OutHeight);  /* +0x38 */
+        tail[7] = 0;                                                    /* +0x3C */
+        tail[8] = 0;                                                    /* +0x40 */
+        haveWindow = LumiaFrameFormatWindow(Context, mode.OutWidth, mode.OutHeight, config.FrameLength,
+            config.OpLineLength, window);
+    }
+    else {
+        RtlCopyMemory((PUCHAR)Out + LUMIA_AVS_GEOMETRY_TAIL_OFFSET, g_LumiaAvsGeometryTail,
+            sizeof(g_LumiaAvsGeometryTail));
+        haveWindow = LumiaFrameFormatWindow(Context, LUMIA_DCC_MODE_WIDTH, LUMIA_DCC_MODE_HEIGHT,
+            LUMIA_DCC_MODE_FRAME_LENGTH_LINES, LUMIA_DCC_MODE_LINE_LENGTH_PCK, window);
+    }
+    if (haveWindow) {
         RtlCopyMemory(Out, window, sizeof(window));
         WdfSpinLockAcquire(Context->AvsLock);
         RtlCopyMemory(Context->AvsWindow, window, sizeof(window));
@@ -586,6 +791,8 @@ LumiaAvsGeometry(
  * (FUN_1400f1018) reads +0x0C as PClk (settings +0x658 -> sensor slot +0xC0). W10M ConfigResolution
  * (FUN_00403a10) sets +0x08 = handle+0x340 = 0, +0x0C = (int)(mode+0x874 vt_pix_clk / mode+0x8C8 1.0f)
  * and +0x10 = mode+0x7C op_pix_clk ([H] op_pix total). v0.5.0 left +0x0C/+0x10 at 0.
+ * v0.5.4b: with a selected mode, the W10M values of that mode: +0x00/+0x04 = the request interval
+ * (LumiaAvsModeInterval), +0x0C = vt Hz (exact in float32), +0x10 = op Hz.
  */
 static
 ULONG
@@ -598,6 +805,8 @@ LumiaAvsOutputRate(
 {
     PULONG fields = (PULONG)Out;
     ULONG status;
+    LUMIA_MODE mode;
+    LUMIA_MODE_CONFIG config;
     BOOLEAN configured;
 
     status = LumiaAvsZeroReply(Out, OutLen, LUMIA_AVS_OUTPUT_RATE_SIZE, Ret);
@@ -615,6 +824,13 @@ LumiaAvsOutputRate(
     }
     WdfSpinLockRelease(Context->AvsLock);
     if (!configured) {
+        return LUMIA_AVS_STATUS_OK;
+    }
+    if (LumiaAvsSelectedMode(Context, &mode, &config)) {
+        fields[0] = LumiaAvsModeInterval(&config);  /* W10M mode +0x8D0 */
+        fields[1] = fields[0];
+        fields[3] = config.VtHz;                    /* (int)(mode +0x874 / 1.0f) */
+        fields[4] = config.OpHz;                    /* mode +0x7C */
         return LUMIA_AVS_STATUS_OK;
     }
     fields[0] = LUMIA_DCC_MODE_FRAME_INTERVAL_US;   /* W10M mode +0x8D0 */
@@ -678,6 +894,12 @@ LumiaAvsCmd12Reply(
  * never depended on ConfigResolution. CAECBracketing::Config (FUN_1400ef150, run by CAECElfs::Config in
  * OnInitialize, before any 0x3C SET) needs +0x20 and +0x0C non-zero; the v0.4.23 gate made it fail
  * with 0xE and aborted camera initialisation (v0.5.1 [HW]). cmd 0x15/0x16 keep their gate (W10M zeros).
+ * v0.5.4b: with a selected mode the record is that mode's (W10M: the current mode entry; Ghidra shows
+ * index 0, read as the selected mode [H]). A 0x3C SET with W or H 0 left a pending request: the first
+ * cmd 0x0E with W and H non-zero (In {W, H, op, flag, interval}) completes it with its W/H/interval and
+ * the SET's op mode (the 0x0E op field is the constant 2 on the getter path, 11.2). Only while the
+ * sensor is stopped: a stream is never stopped from here (the AVS would not restart it); a pending
+ * request seen while streaming stays pending. ARM64 adaptation, NOT W10M (W10M ignores the request).
  */
 static const ULONG g_LumiaAvsFutureResolution[] = {
     0,                                    /* +0x00 W10M 0 */
@@ -720,17 +942,52 @@ LumiaAvsFutureResolution(
         *Ret = 0;
         return LUMIA_AVS_STATUS_BAD_SIZE;              /* W10M: exact 0x14 / 0x38 */
     }
-    RtlCopyMemory(Out, g_LumiaAvsFutureResolution, LUMIA_AVS_FUTURE_RES_OUT_SIZE);
-    WdfSpinLockAcquire(Context->AvsLock);
-    RtlCopyMemory(Context->AvsFutureResRequest, In, LUMIA_AVS_FUTURE_RES_IN_SIZE);
-    /* v0.5.2: telemetry only - the record is served either way (W10M: valid from open). */
-    if (Context->AvsSensorConfigured) {
-        ++Context->AvsFutureResAfterSet;
+    {
+        BOOLEAN streaming = Context->SessionStreaming;   /* AVS commands are serialized */
+        const ULONG *request = Context->AvsFutureResRequest;
+
+        WdfSpinLockAcquire(Context->AvsLock);
+        RtlCopyMemory(Context->AvsFutureResRequest, In, LUMIA_AVS_FUTURE_RES_IN_SIZE);
+        /* v0.5.2: telemetry only - the record is served either way (W10M: valid from open). */
+        if (Context->AvsSensorConfigured) {
+            ++Context->AvsFutureResAfterSet;
+        }
+        else {
+            ++Context->AvsFutureResBeforeSet;
+        }
+        if (Context->ModePending && request[0] != 0 && request[1] != 0) {
+            if (streaming) {
+                ++Context->ModePendingWhileStreaming;
+            }
+            else {
+                Context->ModePending = FALSE;
+                ++Context->ModePendingResolved;
+                (void)LumiaAvsSelectModeLocked(Context, Context->ModePendingOpMode, request[0], request[1],
+                    request[4], FALSE);
+            }
+        }
+        WdfSpinLockRelease(Context->AvsLock);
     }
-    else {
-        ++Context->AvsFutureResBeforeSet;
+    {
+        LUMIA_MODE mode;
+        LUMIA_MODE_CONFIG config;
+        PULONG record = (PULONG)Out;
+
+        if (!LumiaAvsSelectedMode(Context, &mode, &config)) {
+            RtlCopyMemory(Out, g_LumiaAvsFutureResolution, LUMIA_AVS_FUTURE_RES_OUT_SIZE);
+            return LUMIA_AVS_STATUS_OK;
+        }
+        RtlZeroMemory(record, LUMIA_AVS_FUTURE_RES_OUT_SIZE);
+        record[2] = config.FrameLength;                                   /* +0x08 */
+        record[3] = config.OpLineLength;                                  /* +0x0C */
+        record[4] = mode.OutWidth;                                        /* +0x10 */
+        record[5] = mode.OutHeight;                                       /* +0x14 */
+        record[6] = LumiaModesRatioBits(mode.WoiWidth, mode.OutWidth);    /* +0x18 */
+        record[7] = LumiaModesRatioBits(mode.WoiHeight, mode.OutHeight);  /* +0x1C */
+        record[8] = config.VtHz;                                          /* +0x20 */
+        record[9] = LumiaAvsModeInterval(&config);                        /* +0x24 */
+        record[10] = record[9];                                           /* +0x28 */
     }
-    WdfSpinLockRelease(Context->AvsLock);
     return LUMIA_AVS_STATUS_OK;
 }
 
@@ -792,6 +1049,14 @@ LumiaAvsDispatch(
         WdfSpinLockAcquire(context->AvsLock);
         context->AvsSensorConfigured = FALSE;
         context->AvsSessionOpen = TRUE;     /* v0.5.4a1: in-session cmd 0x16 keeps the v0.4.20 zeros */
+        /* v0.5.4b: W10M open runs the library init (FUN_00402e0c -> FUN_00408f64), which rebuilds the
+         * mode table (line times, zoom ratios). No selection until this session's 0x3C SET. */
+        context->ModeSelected = FALSE;
+        context->ModePending = FALSE;
+        if (NT_SUCCESS(context->ModeTableStatus)) {
+            LUMIA_MODE_LIMITS limits = context->ModeTableLimits;
+            (void)LumiaModesBuildFromDcc(&context->ModeTable, &limits);
+        }
         WdfSpinLockRelease(context->AvsLock);
         LumiaIspClockActivate(context, LUMIA_ISP_CLOCK_TRIGGER_OPEN);
         LumiaIspifProbeMap(context);            /* fallback; PASSIVE only */
@@ -835,11 +1100,15 @@ LumiaAvsDispatch(
      * 1 ms, CSI stop (FUN_0040323c). Gated (stream.c); a gated 0x02 answers OK like v0.4.x. */
     case 0x02: {
         BOOLEAN configured;
+        BOOLEAN selected;
+        LUMIA_MODE_CONFIG mode;
         WdfSpinLockAcquire(context->AvsLock);
         configured = context->AvsSensorConfigured;
+        selected = context->ModeSelected;
+        mode = context->ModeConfig;
         WdfSpinLockRelease(context->AvsLock);
         WdfWaitLockAcquire(context->SessionLock, NULL);
-        status = LumiaSensorSessionStreamStart(context, configured);
+        status = LumiaSensorSessionStreamStart(context, configured, selected ? &mode : NULL);
         WdfWaitLockRelease(context->SessionLock);
         break;
     }
@@ -917,7 +1186,7 @@ LumiaAvsDispatch(
     /* v0.4.17: per-channel CSI table; feeds the VFE PIX interface frequency. 0x22 (the dual-VFE
      * split threshold, out 4) stays 0x14 like W10M: AVS then uses the VFE capability instead. */
     case 0x11:
-        status = LumiaAvsChannelTable(In, InLen, Out, OutLen, &ret);
+        status = LumiaAvsChannelTable(context, In, InLen, Out, OutLen, &ret);
         break;
     default:
         status = LUMIA_AVS_STATUS_UNSUPPORTED;
@@ -1186,6 +1455,43 @@ LumiaAvsFlushWorkItem(
         RtlInitUnicodeString(&name, L"AvsFutureResRequest");
         (void)WdfRegistryAssignValue(detectionKey, &name, REG_BINARY,
             (ULONG)sizeof(context->AvsFutureResRequest), context->AvsFutureResRequest);
+        /* v0.5.4b mode selection (ConfigResolution per 0x3C SET): request, result, configuration. */
+        {
+            LUMIA_MODE_REQUEST modeRequest;
+            LUMIA_MODE_RESULT modeResult;
+            LUMIA_MODE_CONFIG modeConfig;
+            ULONG modeCounts[12];
+
+            WdfSpinLockAcquire(context->AvsLock);
+            modeRequest = context->ModeRequest;
+            modeResult = context->ModeResult;
+            modeConfig = context->ModeConfig;
+            modeCounts[0] = context->ModeSelected ? 1u : 0u;
+            modeCounts[1] = context->ModePending ? 1u : 0u;
+            modeCounts[2] = context->ModeCaptureType;
+            modeCounts[3] = context->ModeSelectCount;
+            modeCounts[4] = context->ModeSwitchCount;
+            modeCounts[5] = context->ModeFindFailCount;
+            modeCounts[6] = context->ModeConfigFailCount;
+            modeCounts[7] = context->ModeUnmappedCount;
+            modeCounts[8] = context->ModeNoTableCount;
+            modeCounts[9] = context->ModePendingCount | (context->ModePendingResolved << 16);
+            modeCounts[10] = context->ModePendingWhileStreaming;
+            modeCounts[11] = context->ModeStreamStopForSet | (context->ModeConfigStatus << 16);
+            WdfSpinLockRelease(context->AvsLock);
+            RtlInitUnicodeString(&name, L"ModeSelected");
+            (void)WdfRegistryAssignULong(detectionKey, &name, modeCounts[0]);
+            RtlInitUnicodeString(&name, L"ModeSelectedDcc");
+            (void)WdfRegistryAssignULong(detectionKey, &name, modeCounts[0] ? modeConfig.DccMode : 0u);
+            RtlInitUnicodeString(&name, L"ModeCounts");
+            (void)WdfRegistryAssignValue(detectionKey, &name, REG_BINARY, (ULONG)sizeof(modeCounts), modeCounts);
+            RtlInitUnicodeString(&name, L"ModeRequest");
+            (void)WdfRegistryAssignValue(detectionKey, &name, REG_BINARY, (ULONG)sizeof(modeRequest), &modeRequest);
+            RtlInitUnicodeString(&name, L"ModeResult");
+            (void)WdfRegistryAssignValue(detectionKey, &name, REG_BINARY, (ULONG)sizeof(modeResult), &modeResult);
+            RtlInitUnicodeString(&name, L"ModeConfig");
+            (void)WdfRegistryAssignValue(detectionKey, &name, REG_BINARY, (ULONG)sizeof(modeConfig), &modeConfig);
+        }
         /* v0.4.15 FD power-up record (Clk order = g_LumiaFdClkOffsets: ahb, axi, core, uar). */
         RtlInitUnicodeString(&name, L"FdPowerStage");
         (void)WdfRegistryAssignULong(detectionKey, &name, context->FdPowerStage);

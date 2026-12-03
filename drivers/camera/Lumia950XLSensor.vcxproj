@@ -74,7 +74,9 @@
     <ClCompile Include="source\sensor\csimux.c" />
     <ClCompile Include="source\sensor\frameformat.c" />
     <ClCompile Include="source\sensor\csi.c" />
+    <ClCompile Include="source\sensor\modes.c" />
     <ClInclude Include="include\lumia_sensor.h" />
+    <ClInclude Include="include\lumia_modes.h" />
     <ResourceCompile Include="source\sensor\Lumia950XLSensor.rc" />
     <Inf Include="inf\Lumia950XLSensor.inf"><ExcludedFromBuild>true</ExcludedFromBuild></Inf>
   </ItemGroup>
