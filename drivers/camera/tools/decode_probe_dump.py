@@ -338,7 +338,7 @@ def decode_frame_format(text):
               f" | dummy2 +18/+19/+1A/+1B {b[0x18]}/{b[0x19]}/{b[0x1a]}/{b[0x1b]}"
               f" | flags +04={u32(4)} +0C={u32(0xC)} +14={u32(0x14)}")
     regs(text, ("AvsWindowServed", "AvsWindowZeroServed", "AvsConfiguredSets", "AvsGeometryGated",
-                "AvsRateGated", "AvsRateServed", "AvsFutureResGated", "AvsFutureResServed",
+                "AvsGeometryDetectionServed", "AvsRateGated", "AvsRateServed", "AvsFutureResGated", "AvsFutureResServed",
                 "AvsFutureResBeforeSet", "AvsFutureResAfterSet"))
     req = binary(text, "AvsFutureResRequest")
     if req and len(req) == 20:

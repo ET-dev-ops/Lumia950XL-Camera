@@ -129,6 +129,10 @@ def wrapper(rows, args):
         if d["fmt"] not in FMT_CODE:
             d["skip"] = "unsupported data format"
             continue
+        if args.raw10_only and d["fmt"] != 0:
+            # NOT W10M: v0.5.4b interim set, as if the DCC had no DPCM blocks (our CSI path is RAW10-only so far)
+            d["skip"] = "excluded (interim RAW10-only set)"
+            continue
         code, bpp = FMT_CODE[d["fmt"]]
         lane_mbps = (bpp * d["op_khz"]) // (d["lane_mode"] + 1) // 1000
         d["lane_mbps"] = lane_mbps
@@ -263,16 +267,20 @@ def main():
     ap.add_argument("--dpcm", type=int, default=1, help="camera details formats bit 4 (sensor 0x00C0.. caps)")
     ap.add_argument("--derate", type=int, default=1, help="MSM8994 SoC -> FUN_0041fb14 class 0x15 -> derate")
     ap.add_argument("--lane-clock-tree", type=int, default=1,
-                    help="sensor 0x1138 == 1 [H]: DCC 0x0820 link rate = op_pix x bpp x 4 lanes in every mode")
+                    help="sensor 0x1138 = 1 [HW] (v0.5.4a Detection LaneClockTree, 2026-12-02)")
     ap.add_argument("--vt-lanes", type=int, default=4,
-                    help="sensor 0x1139 [H]: v0.5.3 HW readback FLL 4106 x LLP 6024 at 53.7 ms/frame needs ~4")
+                    help="sensor 0x1139 = 4 [HW] (v0.5.4a Detection VtLanes; matches v0.5.3 53.7 ms/frame)")
     ap.add_argument("--op-lanes", type=int, default=4, help="lane_mode + 1 (FUN_0041658c) [V]")
+    ap.add_argument("--raw10-only", type=int, default=0,
+                    help="interim (NOT W10M): drop non-RAW10 DCC modes; use with --dpcm 0")
     ap.add_argument("--est-fblank", type=int, default=0,
                     help="frame blanking lines used only when no sensor limits are given (0 = fps upper bound)")
-    ap.add_argument("--min-fll", type=int)
-    ap.add_argument("--min-fblank", type=int)
-    ap.add_argument("--bin-min-fll", type=int)
-    ap.add_argument("--bin-min-fblank", type=int)
+    # [HW] v0.5.4a Detection 2026-12-02: 0x1140 = 234, 0x114A = 86, 0x1700 = 234. W10M FUN_0040f93c copies the
+    # full-res min frame blank (0x114A) into the binned set; 0x1708 is the binned min LINE blank [V]
+    ap.add_argument("--min-fll", type=int, default=234, help="sensor 0x1140 [HW]")
+    ap.add_argument("--min-fblank", type=int, default=86, help="sensor 0x114A [HW]")
+    ap.add_argument("--bin-min-fll", type=int, default=234, help="sensor 0x1700 [HW]")
+    ap.add_argument("--bin-min-fblank", type=int, default=86, help="= sensor 0x114A (W10M copy) [HW]")
     args = ap.parse_args()
     rows = build(args)
     pub, order = wrapper(rows, args)

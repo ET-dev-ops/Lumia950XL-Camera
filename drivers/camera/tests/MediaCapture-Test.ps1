@@ -14,22 +14,48 @@
   - Reports the camera privacy consent values; it changes no setting.
   - Every step is logged with its HRESULT to -Log.
   The back camera has a frame-source group since AVS package 1.0.0.2 (2026-12-02, profile key fix).
+  - -Photo (v0.5.4b Phase 0.4): while the reader runs, take ONE photo with CapturePhotoToStreamAsync after
+    -PhotoAfterSec seconds, at the largest advertised Photo stream size, or at -PhotoWidth x -PhotoHeight
+    (v0.5.4a1; it must be an advertised Photo format, all of which are logged). Saves it to -PhotoPath and logs
+    its decoded size. Logs the sensor driver's AVS request record (Detection key: cmd 0x3C SET request,
+    cmd 0x0E request, per-command counts) before init, during preview, after the photo, at the end and after
+    dispose. Read-only on the registry; it changes no setting.
+  - -Width/-Height (aliases -PreviewWidth/-PreviewHeight; default 2560x1440) pick the reader (preview) format,
+    and the VideoRecord size in the MP4 fallback. If either is given explicitly, a size the reader source
+    does not offer fails the run (the offered sizes are logged) instead of keeping another format.
+    For photos, use a preview with the photo's aspect ratio: the ARM64 AVS limits a still to the crop of the
+    mode that is streaming (cmd 0x16 +0x2C/+0x30, SENSOR_MODE_SELECTION.md 11.8). The log notes a mismatch.
 
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File C:\Data\Lumia950XLSensor-Stage2\MediaCapture-Test.ps1
+.EXAMPLE
+  powershell -NoProfile -ExecutionPolicy Bypass -File C:\Data\Lumia950XLSensor-Stage2\MediaCapture-Test.ps1 -Seconds 12 -Photo
+.EXAMPLE
+  powershell -NoProfile -ExecutionPolicy Bypass -File C:\Data\Lumia950XLSensor-Stage2\MediaCapture-Test.ps1 -Seconds 12 -Photo -PhotoWidth 1920 -PhotoHeight 1080
+.EXAMPLE
+  powershell -NoProfile -ExecutionPolicy Bypass -File C:\Data\Lumia950XLSensor-Stage2\MediaCapture-Test.ps1 -Seconds 12 -PreviewWidth 1440 -PreviewHeight 1080 -Photo -PhotoWidth 4160 -PhotoHeight 3120
 #>
 param(
     [int]$Seconds = 10,
-    [int]$Width = 2560,
-    [int]$Height = 1440,
+    [Alias('PreviewWidth')][int]$Width = 2560,    # reader (preview) format; explicit = must be offered
+    [Alias('PreviewHeight')][int]$Height = 1440,
     [int]$TimeoutSec = 60,
     [string]$Log = (Join-Path $PSScriptRoot 'mediacapture-test.log'),
     [string]$SavePath = '',  # optional: also write the recorded MP4 here (record fallback only)
     [string]$SaveFrame = '', # optional: write one reader frame here as JPEG (frame reader path only)
-    [int]$SaveFrameIndex = 30
+    [int]$SaveFrameIndex = 30,
+    [switch]$Photo,          # take one photo during the reader run (v0.5.4b Phase 0.4)
+    [string]$PhotoPath = (Join-Path $PSScriptRoot 'photo-test.jpg'),
+    [int]$PhotoAfterSec = 4,
+    [int]$PhotoWidth = 0,    # v0.5.4a1: photo size to request; 0 = the largest advertised Photo format
+    [int]$PhotoHeight = 0,
+    [string]$DetectionKey = 'HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\QCOM2434\15\Device Parameters\Detection'
 )
 
 $ErrorActionPreference = 'Stop'
+# An explicitly given preview size must be offered by the reader source (no silent fallback).
+$script:ExplicitPreview = $PSBoundParameters.ContainsKey('Width') -or $PSBoundParameters.ContainsKey('Height')
+$script:PreviewSize = $null   # the reader format in use, for the photo/preview aspect note
 Set-Content -Path $Log -Value ('MediaCapture-Test started {0:yyyy-MM-dd HH:mm:ss}' -f (Get-Date))
 
 function Write-Log([string]$Message) {
@@ -89,6 +115,93 @@ $null = [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Str
 $null = [Windows.Storage.Streams.DataReader, Windows.Storage.Streams, ContentType = WindowsRuntime]
 $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
 $null = [Windows.Graphics.Imaging.BitmapEncoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+$null = [Windows.Media.MediaProperties.ImageEncodingProperties, Windows.Media.MediaProperties, ContentType = WindowsRuntime]
+
+# -Photo only: log the sensor driver's AVS request record (read-only registry read).
+function Write-AvsSnapshot([string]$Label) {
+    if (-not $Photo) { return }
+    try {
+        $k = Get-ItemProperty -Path $DetectionKey -ErrorAction Stop
+        $hex = { param($b) if ($null -eq $b) { '<none>' } else { ($b | ForEach-Object { $_.ToString('X2') }) -join '' } }
+        Write-Log ("avs[{0}] 3C set={1} get={2} req={3}" -f $Label, $k.Avs3CSetCount, $k.Avs3CGetCount, (& $hex $k.Avs3CRequest))
+        Write-Log ("avs[{0}] 0E beforeSet={1} afterSet={2} req={3}" -f $Label, $k.AvsFutureResBeforeSet, $k.AvsFutureResAfterSet, (& $hex $k.AvsFutureResRequest))
+        Write-Log ("avs[{0}] 16 detection={1} gated={2} window={3} | 3C configuredSets={4}" -f $Label, $k.AvsGeometryDetectionServed, $k.AvsGeometryGated, $k.AvsWindowServed, $k.AvsConfiguredSets)
+        $b = $k.AvsCmdCounts
+        if ($b) {
+            $counts = for ($i = 0; $i + 4 -le $b.Length; $i += 4) {
+                $v = [BitConverter]::ToUInt32($b, $i)
+                if ($v) { '{0:X2}:{1}' -f ($i / 4), $v }
+            }
+            Write-Log ("avs[{0}] cmd counts {1}" -f $Label, ($counts -join ' '))
+        }
+    }
+    catch { Write-Log ("avs[{0}] {1}" -f $Label, (Get-ErrorText $_)) }
+}
+
+# -Photo only: one CapturePhotoToStreamAsync at the largest advertised Photo stream size, or at
+# -PhotoWidth x -PhotoHeight (v0.5.4a1).
+function Invoke-PhotoCapture($Capture) {
+    $photoType = [Windows.Media.Capture.MediaStreamType]::Photo
+    $explicit = ($PhotoWidth -gt 0 -and $PhotoHeight -gt 0)
+    try {
+        $props = @($Capture.VideoDeviceController.GetAvailableMediaStreamProperties($photoType))
+        Write-Log ("Photo formats ({0}): {1}" -f $props.Count, (($props | ForEach-Object { '{0} {1}x{2}' -f $_.Subtype, $_.Width, $_.Height }) -join ', '))
+        if ($explicit) {
+            $best = $props | Where-Object { $_.Width -eq $PhotoWidth -and $_.Height -eq $PhotoHeight } | Select-Object -First 1
+        }
+        else {
+            $best = $props | Sort-Object { [int64]$_.Width * [int64]$_.Height } -Descending | Select-Object -First 1
+        }
+        if ($best -and $script:PreviewSize) {
+            $pw = [double]$script:PreviewSize[0]; $ph = [double]$script:PreviewSize[1]
+            if ($ph -gt 0 -and [Math]::Abs(([double]$best.Width / [double]$best.Height) - ($pw / $ph)) -gt 0.01) {
+                Write-Log ("NOTE photo {0}x{1} and preview {2}x{3} differ in aspect ratio: the AVS limits a still to the streaming mode's crop (cmd 0x16 +0x2C/+0x30), so the request may be clamped (SENSOR_MODE_SELECTION.md 11.8)" -f
+                    $best.Width, $best.Height, $script:PreviewSize[0], $script:PreviewSize[1])
+            }
+        }
+        if ($best) {
+            Write-Log ("SetMediaStreamPropertiesAsync Photo {0} {1}x{2}" -f $best.Subtype, $best.Width, $best.Height)
+            Wait-Action ($Capture.VideoDeviceController.SetMediaStreamPropertiesAsync($photoType, $best))
+        }
+        elseif (-not $explicit) { Write-Log 'no Photo stream properties; using the default' }
+    }
+    catch {
+        Write-Log ('photo stream properties ' + (Get-ErrorText $_))
+        if ($explicit) { throw }     # an explicit size must not silently fall back to the default
+    }
+    # An explicit size that is not advertised fails the photo instead of taking it at another size.
+    if ($explicit -and -not $best) { throw ("no advertised Photo format {0}x{1}" -f $PhotoWidth, $PhotoHeight) }
+    $stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+    $encoding = [Windows.Media.MediaProperties.ImageEncodingProperties]::CreateJpeg()
+    Write-Log 'CapturePhotoToStreamAsync ...'
+    $t0 = Get-Date
+    Wait-Action ($Capture.CapturePhotoToStreamAsync($encoding, $stream))
+    $size = $stream.Size
+    Write-Log ("CapturePhotoToStreamAsync OK in {0:N0} ms, {1} bytes" -f ((Get-Date) - $t0).TotalMilliseconds, $size)
+    $label = 'PHOTO'
+    try {
+        $stream.Seek(0)
+        $decoder = Wait-Operation ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+        Write-Log ("photo decoded {0}x{1}" -f $decoder.PixelWidth, $decoder.PixelHeight)
+        $label = 'PHOTO-{0}x{1}' -f $decoder.PixelWidth, $decoder.PixelHeight
+    }
+    catch { Write-Log ('photo decode ' + (Get-ErrorText $_)) }
+    if ($PhotoPath -and $size -gt 0) {
+        try {
+            $dr = New-Object Windows.Storage.Streams.DataReader($stream.GetInputStreamAt(0))
+            $loaded = Wait-Operation ($dr.LoadAsync([uint32]$size)) ([uint32])
+            $bytes = New-Object byte[] $loaded
+            $dr.ReadBytes($bytes)
+            [System.IO.File]::WriteAllBytes($PhotoPath, $bytes)
+            $dr.Dispose()
+            Write-Log ("saved photo {0} bytes to {1}" -f $loaded, $PhotoPath)
+        }
+        catch { Write-Log ('photo save ' + (Get-ErrorText $_)) }
+    }
+    $stream.Dispose()
+    return $label
+}
 
 # Write a SoftwareBitmap (any format) as JPEG: convert to BGRA8 first, encode into memory, save the bytes.
 function Save-BitmapJpeg($Bitmap, [string]$Path) {
@@ -157,6 +270,8 @@ foreach ($key in @("HKLM:\$consentBase", "HKCU:\$consentBase", "HKCU:\$consentBa
 $capture = $null
 $reader = $null
 $result = 'FAILED'
+$photoResult = ''
+Write-AvsSnapshot 'before-init'
 try {
     # --- 1. find the back camera ---------------------------------------------------------------
     $devices = Wait-Operation ([Windows.Devices.Enumeration.DeviceInformation]::FindAllAsync(
@@ -194,7 +309,8 @@ try {
         try {
             $props = $capture.VideoDeviceController.GetAvailableMediaStreamProperties([Windows.Media.Capture.MediaStreamType]::$kind)
             Write-Log ("{0}: {1} format(s)" -f $kind, @($props).Count)
-            foreach ($p in ($props | Select-Object -First 12)) {
+            $max = if ($kind -eq 'VideoRecord') { 12 } else { 1000 }   # all preview formats; record has ~100
+            foreach ($p in ($props | Select-Object -First $max)) {
                 $fps = if ($p.FrameRate -and $p.FrameRate.Denominator) { '{0:N2}' -f ($p.FrameRate.Numerator / $p.FrameRate.Denominator) } else { '-' }
                 Write-Log ("  {0} {1}x{2} fps={3}" -f $p.Subtype, $p.Width, $p.Height, $fps)
             }
@@ -211,6 +327,13 @@ try {
         }
     }
     if (-not $source) {
+        if ($Photo) {
+            Write-Log 'no frame sources: photo only'
+            try { $photoResult = Invoke-PhotoCapture $capture } catch { $photoResult = 'PHOTO-FAILED'; Write-Log ('ERROR photo ' + (Get-ErrorText $_)) }
+            Write-AvsSnapshot 'after-photo'
+            $result = 'NO-READER'
+            return
+        }
         Write-Log 'no frame sources: recording to memory instead'
         $result = Invoke-RecordTest $capture
         return
@@ -220,10 +343,15 @@ try {
     if ($format) {
         Write-Log ("SetFormatAsync {0} {1}x{2}" -f $format.Subtype, $format.VideoFormat.Width, $format.VideoFormat.Height)
         Wait-Action ($source.SetFormatAsync($format))
+        $script:PreviewSize = @($format.VideoFormat.Width, $format.VideoFormat.Height)
     }
     else {
+        $offered = ($source.SupportedFormats | ForEach-Object { '{0}x{1}' -f $_.VideoFormat.Width, $_.VideoFormat.Height } | Select-Object -Unique) -join ', '
+        # An explicit preview size must not silently fall back to another format.
+        if ($script:ExplicitPreview) { throw ("no reader format {0}x{1}; offered: {2}" -f $Width, $Height, $offered) }
         $current = $source.CurrentFormat
-        Write-Log ("no {0}x{1} format; keeping {2} {3}x{4}" -f $Width, $Height, $current.Subtype, $current.VideoFormat.Width, $current.VideoFormat.Height)
+        Write-Log ("no {0}x{1} format; keeping {2} {3}x{4} (offered: {5})" -f $Width, $Height, $current.Subtype, $current.VideoFormat.Width, $current.VideoFormat.Height, $offered)
+        $script:PreviewSize = @($current.VideoFormat.Width, $current.VideoFormat.Height)
     }
 
     # --- 5. start the reader and poll ----------------------------------------------------------
@@ -237,8 +365,19 @@ try {
     $times = New-Object System.Collections.Generic.List[double]   # SystemRelativeTime, ms
     $lastTicks = -1
     $polls = 0; $repeats = 0
-    $deadline = (Get-Date).AddSeconds($Seconds)
+    $readerStart = Get-Date
+    $deadline = $readerStart.AddSeconds($Seconds)
+    $photoDone = -not $Photo
     while ((Get-Date) -lt $deadline) {
+        if (-not $photoDone -and ((Get-Date) - $readerStart).TotalSeconds -ge $PhotoAfterSec) {
+            $photoDone = $true
+            Write-Log ("frames before the photo: {0}" -f $frames)
+            Write-AvsSnapshot 'preview'
+            try { $photoResult = Invoke-PhotoCapture $capture }
+            catch { $photoResult = 'PHOTO-FAILED'; Write-Log ('ERROR photo ' + (Get-ErrorText $_)) }
+            Write-AvsSnapshot 'after-photo'
+            $framesAtPhoto = $frames
+        }
         $polls++
         $frame = $reader.TryAcquireLatestFrame()
         if ($frame) {
@@ -266,6 +405,8 @@ try {
         Start-Sleep -Milliseconds 5
     }
     Write-Log ("frames acquired in {0} s: {1} (polls {2}, same frame returned again {3})" -f $Seconds, $frames, $polls, $repeats)
+    if ($Photo -and $null -ne $framesAtPhoto) { Write-Log ("frames after the photo: {0}" -f ($frames - $framesAtPhoto)) }
+    Write-AvsSnapshot 'end'
     if ($times.Count -ge 2) {
         $span = $times[$times.Count - 1] - $times[0]
         $gaps = for ($i = 1; $i -lt $times.Count; $i++) { $times[$i] - $times[$i - 1] }
@@ -284,5 +425,7 @@ finally {
         $reader.Dispose()
     }
     if ($capture) { $capture.Dispose(); Write-Log 'MediaCapture disposed' }
+    Write-AvsSnapshot 'disposed'
+    if ($photoResult) { $result = '{0} {1}' -f $result, $photoResult }
     Write-Log ("RESULT {0}" -f $result)
 }

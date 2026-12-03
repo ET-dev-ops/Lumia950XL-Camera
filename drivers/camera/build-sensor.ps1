@@ -127,7 +127,7 @@ Copy-Item -LiteralPath 'C:\Program Files (x86)\Windows Kits\10\Tools\10.0.26100.
     -Destination (Join-Path $packageDir 'tools\devcon.exe')
 
 $packageInf = Join-Path $packageDir 'Lumia950XLSensor.inf'
-& $stampinf -f $packageInf -a arm64 -d '12/02/2026' -v '0.5.4.0'
+& $stampinf -f $packageInf -a arm64 -d '12/02/2026' -v '0.5.4.1'
 if ($LASTEXITCODE -ne 0) { throw "stampinf failed: $LASTEXITCODE" }
 
 if ($TestSign) {
@@ -174,6 +174,7 @@ $manifest | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $packageDir 'ma
 if ($LASTEXITCODE -ne 0) { throw 'Static sensor-package verification failed.' }
 
 Write-Host "Stage 2 sensor package completed: $packageDir"
+Write-Host 'v0.5.4a1: sensor cmd 0x16 outside an AVS session (boot detection) answers +0x2C/+0x30 = max still size 5344x3008 (crop size of the configured state), rest zero - the ARM64 AVS clamps the still pin to it (FUN_1401eb340; zeros gave a 0x0 still pin and the snapshot CAMIF divide-by-zero); ARM64 adaptation, NOT W10M (W10M AVS FUN_004b22bc has no clamp); in-session v0.4.20 gate unchanged - SENSOR_MODE_SELECTION.md 11.6'
 Write-Host 'v0.5.4a: READ-ONLY SMIA++ static information at boot detection - W10M read_static_information register set (FUN_0040f1a8/FUN_0040f93c: clock limits 0x1120-0x1177, frame/line limits 0x1140-0x114B, binned 0x1700-0x1709, address/output limits 0x1180-0x118F, 0x1B04, 0x1A00) + data-format descriptors 0x00C0-0x00FF published under Detection; no streaming change - SENSOR_MODE_SELECTION.md'
 Write-Host 'v0.5.3: image orientation per W10M - SMIA++ 0x0101 = 3 (mirror+flip) at session start from Parameters\FlipMirror (absent = 1, W10M camcalibration.inf RFC value; FUN_00408528/FUN_00407554/FUN_00411064), cmd 0x14 Bayer format from the W10M FUN_00406b20 table (map[pixel_order ^ 0x0101]) - CAMERA_ORIENTATION.md'
 Write-Host 'v0.5.3: flash LED off during camera sessions - session power-up skips platform GPIO indices 6/7 (W10M qccamflash8994/qccamflashtertiary8994 flash pins; Parameters\SessionGpioMask overrides, default 0x33F); boot detection sweep unchanged'

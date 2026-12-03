@@ -591,9 +591,33 @@ def main(package_arg):
     for name, text in (("0x16", geometry), ("0x15", rate15)):
         gate = text.index("configured = Context->AvsSensorConfigured;")
         assert text.index("LumiaAvsZeroReply(") < gate, f"cmd {name} must zero before the gate"
-        assert "if (!configured) {\n        return LUMIA_AVS_STATUS_OK;\n    }" in text, f"cmd {name} gate changed"
-    assert geometry.index("if (!configured) {\n        return") < geometry.index("RtlCopyMemory((PUCHAR)Out + LUMIA_AVS_GEOMETRY_TAIL_OFFSET")
-    assert geometry.index("if (!configured) {\n        return") < geometry.index("LumiaFrameFormatWindow(Context, window)")
+    assert "if (!configured) {\n        return LUMIA_AVS_STATUS_OK;\n    }" in rate15, "cmd 0x15 gate changed"
+    # v0.5.4a1 (SENSOR_MODE_SELECTION.md 11.6): inside a session cmd 0x16 keeps the v0.4.20 zeros; outside
+    # a session (boot detection) the gated reply adds ONLY the max still size (+0x2C/+0x30 = the crop size).
+    g16 = "    if (!configured) {\n        if (detection) {\n            RtlCopyMemory((PUCHAR)Out + " \
+          "LUMIA_AVS_GEOMETRY_MAX_STILL_OFFSET, g_LumiaAvsGeometryMaxStill,\n" \
+          "                sizeof(g_LumiaAvsGeometryMaxStill));\n        }\n        return LUMIA_AVS_STATUS_OK;\n    }\n"
+    assert geometry.count(g16) == 1, "cmd 0x16 gate changed"
+    gated16 = geometry.index(g16)
+    assert geometry.index("configured = Context->AvsSensorConfigured;") < gated16
+    assert geometry.index("detection = (BOOLEAN)!Context->AvsSessionOpen;") < gated16
+    assert geometry.count("RtlCopyMemory(") == 4, "cmd 0x16 copy sites changed"   # max still, tail, window x2
+    assert gated16 < geometry.index("RtlCopyMemory((PUCHAR)Out + LUMIA_AVS_GEOMETRY_TAIL_OFFSET")
+    assert gated16 < geometry.index("LumiaFrameFormatWindow(Context, window)")
+    assert "#define LUMIA_AVS_GEOMETRY_MAX_STILL_OFFSET 0x2Cu" in probe
+    ms = probe[probe.index("static const ULONG g_LumiaAvsGeometryMaxStill[] = {"):]
+    ms = ms[:ms.index("};")]
+    assert re.findall(r"^\s+([A-Z_0-9]+),", ms, flags=re.M) == ["LUMIA_DCC_MODE_CROP_WIDTH", "LUMIA_DCC_MODE_CROP_HEIGHT"], \
+        "max still size must be the configured-state crop size"
+    assert "C_ASSERT(LUMIA_AVS_GEOMETRY_MAX_STILL_OFFSET == LUMIA_AVS_GEOMETRY_TAIL_OFFSET + 3u * sizeof(ULONG));" in probe
+    assert entries[3:5] == ["LUMIA_DCC_MODE_CROP_WIDTH,", "LUMIA_DCC_MODE_CROP_HEIGHT,"], "tail +0x2C/+0x30 changed"
+    assert probe.count("AvsSessionOpen = TRUE;") == 1 and "context->AvsSessionOpen = TRUE;" in open_hook, \
+        "session-open state must be set only at cmd 0x00 open"
+    close_hook = probe[probe.index("    } else if (Command == 0x01) {"):]
+    close_hook = close_hook[:close_hook.index("LumiaSensorSessionStreamStop(")]
+    assert probe.count("AvsSessionOpen = FALSE;") == 1 and "context->AvsSessionOpen = FALSE;" in close_hook, \
+        "session-open state must be cleared only at cmd 0x01 close"
+    assert 'L"AvsGeometryDetectionServed"' in probe, "AvsGeometryDetectionServed not flushed to the registry"
     assert rate15.index("if (!configured) {\n        return") < rate15.index("fields[0] = LUMIA_DCC_MODE_FRAME_INTERVAL_US;")
     assert rate15.index("if (!configured) {\n        return") < rate15.index("fields[3] = LUMIA_DCC_MODE_VT_PIX_RATE_HZ;")
     assert rate15.index("if (!configured) {\n        return") < rate15.index("fields[4] = LUMIA_DCC_MODE_PIX_RATE_PPS;")

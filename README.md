@@ -16,10 +16,11 @@ Evidence labels used throughout the docs:
 - The rear camera streams.
 - Windows Camera 2021.105.10.0 shows a live preview.
 - The image is upright, the colours are correct, and the flash stays off.
+- First photo (sensor driver v0.5.4a1, December 2026): a 1920×1080 JPEG through Windows.Media.Capture in about 1.1 s. Exposure is fixed, so the image is dark.
 
 **Limits:**
 - One fixed sensor mode: 2672×1504 binned, at about 18.6 fps.
-- No photo-resolution switching.
+- No photo-resolution switching. Photos larger than 2672×1504 (for example 4160×3120) fail, because the ISP would have to upscale.
 - No autofocus, OIS or flash control.
 - The front cameras are not done.
 

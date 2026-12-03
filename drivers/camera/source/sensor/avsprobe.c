@@ -38,6 +38,8 @@
  *  - v0.4.21: cmd 0x16 tail in the ARM64 layout (rolloff scale at +0x34/+0x38).
  *  - v0.4.22: cmd 0x1A answered with W10M's open-state zeros (0x18 B) - ConfigureChannelGain.
  *  - v0.4.23: cmd 0x0E future sensor resolution (W10M current-mode record, gated on 0x3C SET).
+ *  - v0.5.4a1: outside a session (boot detection) cmd 0x16 carries the max still size at +0x2C/+0x30
+ *    (ARM64 still-pin clamp; ARM64 adaptation, NOT W10M). In-session gate unchanged.
  */
 #include "lumia_sensor.h"
 #include "lumia_dcc_tables.h"
@@ -496,6 +498,25 @@ C_ASSERT(LUMIA_AVS_GEOMETRY_TAIL_OFFSET + sizeof(g_LumiaAvsGeometryTail) == LUMI
 C_ASSERT(LUMIA_AVS_GEOMETRY_WINDOW * sizeof(ULONG) == LUMIA_AVS_GEOMETRY_TAIL_OFFSET);
 C_ASSERT(LUMIA_DCC_MODE_CROP_WIDTH >= LUMIA_DCC_MODE_WIDTH && LUMIA_DCC_MODE_CROP_HEIGHT >= LUMIA_DCC_MODE_HEIGHT);
 
+/*
+ * v0.5.4a1 (SENSOR_MODE_SELECTION.md 11.6) [V]: at boot detection, outside any session, the ARM64 AVS
+ * (FUN_14003bf68 -> FUN_14003bc68) stores cmd 0x16 +0x2C/+0x30 as the sensor's max still size, and
+ * CPin::InitializeVideoInfoHeader (FUN_1401eb340) clamps the still pin to it when both are smaller.
+ * The v0.4.20 zeros gave a 0x0 still pin, and the snapshot then stopped at the CAMIF divide-by-zero
+ * (FUN_140094310) [HW 2026-12-02]. The W10M AVS (FUN_004b22bc) has no such clamp.
+ * ARM64 adaptation, NOT W10M: outside a session serve the crop size the configured state serves; all
+ * other fields stay zero. A pin is clamped only if it is wider AND taller than this, so a size of at
+ * least the largest advertised photo area (4160x3120 [HW]) clamps nothing (W10M pin behaviour).
+ */
+#define LUMIA_AVS_GEOMETRY_MAX_STILL_OFFSET 0x2Cu
+static const ULONG g_LumiaAvsGeometryMaxStill[] = {
+    LUMIA_DCC_MODE_CROP_WIDTH,     /* +0x2C max still W (same value as tail +0x2C) */
+    LUMIA_DCC_MODE_CROP_HEIGHT,    /* +0x30 max still H (same value as tail +0x30) */
+};
+C_ASSERT(LUMIA_AVS_GEOMETRY_MAX_STILL_OFFSET == LUMIA_AVS_GEOMETRY_TAIL_OFFSET + 3u * sizeof(ULONG));
+C_ASSERT(LUMIA_AVS_GEOMETRY_MAX_STILL_OFFSET + sizeof(g_LumiaAvsGeometryMaxStill) <= LUMIA_AVS_GEOMETRY_SIZE);
+C_ASSERT((ULONGLONG)LUMIA_DCC_MODE_CROP_WIDTH * LUMIA_DCC_MODE_CROP_HEIGHT >= 4160ull * 3120ull);
+
 static
 ULONG
 LumiaAvsGeometry(
@@ -509,22 +530,33 @@ LumiaAvsGeometry(
     ULONG status;
 
     BOOLEAN configured;
+    BOOLEAN detection;
 
     C_ASSERT(sizeof(window) <= LUMIA_AVS_GEOMETRY_SIZE);
     status = LumiaAvsZeroReply(Out, OutLen, LUMIA_AVS_GEOMETRY_SIZE, Ret);
     if (status != LUMIA_AVS_STATUS_OK || Out == NULL) {
         return status;
     }
-    /* v0.4.20: W10M open state = zeros until ConfigResolution (FUN_00404790 zeroes handle+0x34C..);
-     * serving the mode values from boot changed AVS's still pin (0x0 -> 4160x3120) and the Camera
-     * app hung before preview (v0.4.19, VFE_OUTPUT_SIZE_CLAMP.md section 7). */
+    /* v0.4.20: W10M open state = zeros until ConfigResolution (FUN_00404790 zeroes handle+0x34C..).
+     * (The v0.4.19 Camera-app hang blamed on serving these from boot was the Store app update,
+     * VFE_OUTPUT_SIZE_CLAMP.md section 10.) v0.5.4a1: outside a session only the max still size. */
     WdfSpinLockAcquire(Context->AvsLock);
     configured = Context->AvsSensorConfigured;
+    detection = (BOOLEAN)!Context->AvsSessionOpen;
     if (!configured) {
-        ++Context->AvsGeometryGated;
+        if (detection) {
+            ++Context->AvsGeometryDetectionServed;
+        }
+        else {
+            ++Context->AvsGeometryGated;
+        }
     }
     WdfSpinLockRelease(Context->AvsLock);
     if (!configured) {
+        if (detection) {
+            RtlCopyMemory((PUCHAR)Out + LUMIA_AVS_GEOMETRY_MAX_STILL_OFFSET, g_LumiaAvsGeometryMaxStill,
+                sizeof(g_LumiaAvsGeometryMaxStill));
+        }
         return LUMIA_AVS_STATUS_OK;
     }
     RtlCopyMemory((PUCHAR)Out + LUMIA_AVS_GEOMETRY_TAIL_OFFSET, g_LumiaAvsGeometryTail,
@@ -759,6 +791,7 @@ LumiaAvsDispatch(
          * again only after this session's cmd 0x3C SET. */
         WdfSpinLockAcquire(context->AvsLock);
         context->AvsSensorConfigured = FALSE;
+        context->AvsSessionOpen = TRUE;     /* v0.5.4a1: in-session cmd 0x16 keeps the v0.4.20 zeros */
         WdfSpinLockRelease(context->AvsLock);
         LumiaIspClockActivate(context, LUMIA_ISP_CLOCK_TRIGGER_OPEN);
         LumiaIspifProbeMap(context);            /* fallback; PASSIVE only */
@@ -777,6 +810,11 @@ LumiaAvsDispatch(
         LumiaSensorSessionPowerUp(context);
         WdfWaitLockRelease(context->SessionLock);
     } else if (Command == 0x01) {
+        /* v0.5.4a1: the session ends; a later out-of-session cmd 0x16 (re-detection) gets the max
+         * still size again. */
+        WdfSpinLockAcquire(context->AvsLock);
+        context->AvsSessionOpen = FALSE;
+        WdfSpinLockRelease(context->AvsLock);
         /* v0.5.0: stop a stream AVS left running, then drop the session power, before the mux
          * release / DeviceDeactivate below. */
         WdfWaitLockAcquire(context->SessionLock, NULL);
@@ -1134,6 +1172,8 @@ LumiaAvsFlushWorkItem(
         (void)WdfRegistryAssignULong(detectionKey, &name, context->AvsConfiguredSets);
         RtlInitUnicodeString(&name, L"AvsGeometryGated");
         (void)WdfRegistryAssignULong(detectionKey, &name, context->AvsGeometryGated);
+        RtlInitUnicodeString(&name, L"AvsGeometryDetectionServed");   /* v0.5.4a1 */
+        (void)WdfRegistryAssignULong(detectionKey, &name, context->AvsGeometryDetectionServed);
         RtlInitUnicodeString(&name, L"AvsRateGated");
         (void)WdfRegistryAssignULong(detectionKey, &name, context->AvsRateGated);
         RtlInitUnicodeString(&name, L"AvsRateServed");

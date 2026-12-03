@@ -726,6 +726,10 @@ typedef struct _LUMIA_SENSOR_DEVICE_CONTEXT {
     ULONG AvsGeometryGated;         /* cmd 0x16 answered with open-state zeros */
     ULONG AvsRateGated;             /* cmd 0x15 answered with open-state zeros */
     ULONG AvsRateServed;            /* cmd 0x15 answered with the configured frame interval */
+    /* v0.5.4a1 (SENSOR_MODE_SELECTION.md 11.6): TRUE from cmd 0x00 open to cmd 0x01 close. Outside a
+     * session (boot detection) cmd 0x16 carries the max still size at +0x2C/+0x30. Guarded by AvsLock. */
+    BOOLEAN AvsSessionOpen;
+    ULONG AvsGeometryDetectionServed;   /* cmd 0x16 answered outside a session with the max still size */
     ULONG AvsFutureResBeforeSet;    /* v0.5.2 cmd 0x0E answered (mode record) before the session's 0x3C SET */
     ULONG AvsFutureResAfterSet;     /* v0.5.2 cmd 0x0E answered (mode record) after the 0x3C SET */
     ULONG AvsFutureResRequest[LUMIA_AVS_FUTURE_RES_IN_SIZE / sizeof(ULONG)];   /* last request */
